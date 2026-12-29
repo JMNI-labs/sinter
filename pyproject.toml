@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sinter"
+version = "0.2.0"
+description = "Sinter Quantization & Interchange Toolkit — pure-NumPy BVT v4 (bvt_v4_n32k64) and BVT v3.3 (bvt_pair_e4m3_v1) trellis codec, repacker, re-sharder, and fail-closed checkpoint verifier"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+    {name = "JMNI Labs"},
+]
+
+[project.urls]
+Homepage = "https://github.com/JMNI-labs/sinter"
+Repository = "https://github.com/JMNI-labs/sinter"
+Issues = "https://github.com/JMNI-labs/sinter/issues"
+keywords = [
+    "quantization",
+    "trellis-quantization",
+    "bvt",
+    "ldlq",
+    "wava",
+    "fp8",
+    "e4m3",
+    "safetensors",
+    "apple-silicon",
+    "blackwell",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.3"]
+safetensors = ["safetensors>=0.4"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+sinter = "sinter.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sinter*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,0 +1,11 @@
+Sinter Quantization & Interchange Toolkit
+Copyright 2026 Sinter Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Attribution & Wire Specification Notices:
+- Implements bit-exact encoders, decoders, layout converters, and fail-closed
+  checkpoint verifiers compatible with the BVT wire format family:
+  - BVT v4 (bvt_v4_n32k64 / hyb_n32k64, HYB-E4M3 D=64 4x32 rings + coupled UE8M0 Vernier)
+  - BVT v3.3 (bvt_pair_e4m3_v1 / PAIR8K, HYB-E4M3-4K, and A1-D32 dual-plane)
+- Inspired by and interoperable with eidonix-ai/bvt (Apache License, Version 2.0).
