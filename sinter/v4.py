@@ -30,6 +30,12 @@ from sinter.codec import _E4M3_DECODE_TABLE_F32, fwht128_np
 
 V4_ABI_VERSION: Final[str] = "bvt_v4_n32k64"
 V4_TILE_LAYOUT: Final[str] = "hyb_n32k64"
+V4_E4M3_CODEC_TOKEN: Final[str] = "HYB-E4M3"
+V4_INT8_CODEC_TOKEN: Final[str] = "HYB-INT8"
+V4_INT8_CODEC_CONTRACT: Final[str] = "bvt_pair_int8_v1"
+V4_INT8_ROW_SCALE_MODE: Final[str] = "unit_rms_fp16"
+V4_INT8_SIGMA_MAX: Final[float] = 3.8
+V4_INT8_VALID_LUT_SIZES: Final[frozenset[int]] = frozenset({1024, 2048, 4096})
 
 HYB_HMUL: Final[int] = 0x61C86A4D
 HYB_HADD: Final[int] = 0x85EBCA6B
@@ -57,6 +63,28 @@ CANONICAL_V4_P1_4K_D4_SHA256: Final[str] = (
 CANONICAL_V4_P2_4K_D4_SHA256: Final[str] = (
     "2ec820ec4ae21ffd6eaf35b538dfb589439a5ac2c83f9a317ebc5fdb1c9e7bb4"
 )
+
+CANONICAL_V4_INT8_8K_D2_POC_SHA256: Final[str] = (
+    "ec42bc5c6c6898350a8e83744d0d9cb9bb51ca7fd7b904ea600035bdc7c9ba4a"
+)
+CANONICAL_V4_INT8_8K_D2_SHA256: Final[str] = (
+    "a34cf997d569b32ca3ebe7ab69b4033eb8944c8fc383949f8c49e9938352bc68"
+)
+CANONICAL_V4_INT8_4K_D4_SHA256: Final[str] = (
+    "e24f4af1fb1b4037b21b320d2adca57383646806b24d935e41e9ecffd5e72fe5"
+)
+CANONICAL_V4_INT8_2K_D4_SHA256: Final[str] = (
+    "1d04bd3a1e3c347530c909e6c78a778104806376d05625b7da2552ed7c0af0fd"
+)
+
+CANONICAL_V4_INT8_LUT_SHA256S_BY_MODE: Final[dict[str, frozenset[str]]] = {
+    V4_SIGN_XOR_HASH_MSB_D2: frozenset(
+        {CANONICAL_V4_INT8_8K_D2_POC_SHA256, CANONICAL_V4_INT8_8K_D2_SHA256}
+    ),
+    V4_SIGN_XOR_PAIR_MSB_SWAP: frozenset(
+        {CANONICAL_V4_INT8_4K_D4_SHA256, CANONICAL_V4_INT8_2K_D4_SHA256}
+    ),
+}
 
 V4_P1_SIGMA: Final[float] = 16.0
 V4_P2_SIGMA: Final[float] = 17.120454
@@ -126,6 +154,8 @@ V4_RATE_NAME_TO_ID: Final[dict[str, int]] = {
 
 def resolve_v4_rate_id(rate: int | str) -> int:
     """Resolve a BVT v4 rate ID or name (``R150..R400``); rejects reserved ``2`` and ``4`` fail-closed."""
+    if isinstance(rate, bool):
+        raise ValueError(f"BVT v4 rate must be an int or str, got bool {rate!r}")
     if isinstance(rate, (int, np.integer)):
         rid = int(rate)
         if rid in V4_RESERVED_RATE_IDS:
@@ -412,6 +442,305 @@ def default_v4_lut_for_mode(sign_xor_mode: str, *, plane: int = 1) -> tuple[np.n
 
 
 # ---------------------------------------------------------------------------
+# 2b. Canonical HYB-INT8 (bvt_pair_int8_v1) u7|u7 LUTs & Validation
+# ---------------------------------------------------------------------------
+
+
+def _build_v4_int8_poc_from_e4m3(
+    lut_f32: np.ndarray,
+    lut_rms: float,
+    sigma_max: float = V4_INT8_SIGMA_MAX,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    sm = float(sigma_max)
+    if not math.isfinite(sm) or sm <= 0.0:
+        raise ValueError(f"sigma_max must be positive and finite, got {sigma_max!r}")
+    unit_f64 = lut_f32.astype(np.float64) / float(lut_rms)
+    q = np.clip(np.rint(unit_f64 * (127.0 / sm)), 0.0, 127.0).astype(np.uint8)
+    lut_u16 = np.ascontiguousarray(
+        q[:, 0].astype(np.uint16) | (q[:, 1].astype(np.uint16) << np.uint16(8)),
+        dtype=np.uint16,
+    )
+    lut_s8 = np.ascontiguousarray(q.astype(np.int8))
+    rms = float(np.sqrt(np.mean(q.astype(np.float64) ** 2)))
+    return lut_u16, lut_s8, rms
+
+
+def build_v4_int8_poc_lut(
+    sigma_max: float = V4_INT8_SIGMA_MAX,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Build the PoC ``HYB-INT8`` 8 KiB D2 ``u7|u7`` LUT derived from ``V4_P1_8K_D2_U16``.
+
+    Exact reproduction of upstream ``bvt5_codec.py::build_canonical_hyb_int8_8k_d2_u16(3.8)``:
+    normalizes ``V4_P1_8K_D2_F32`` to unit RMS, scales by ``127.0 / sigma_max``, rounds and
+    clips strictly into ``[0..127]`` (bit-7 == 0), and packs ``lo | (hi << 8)`` as ``uint16``.
+    Returns ``(lut_u16[4096], lut_s8[4096, 2], rms)``.
+    """
+    return _build_v4_int8_poc_from_e4m3(V4_P1_8K_D2_F32, V4_P1_8K_D2_RMS, sigma_max=sigma_max)
+
+
+def build_v4_int8_lut(
+    lut_bits: int,
+    *,
+    is_d4: bool,
+    sigma_max: float = V4_INT8_SIGMA_MAX,
+    perm_mul: int = V4_LUT_PERM_MUL,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Build a direct continuous R2-polar Gaussian ``u7|u7`` INT8 LUT with ``perm_mul`` shuffle.
+
+    Uses Plastic-constant R2 low-discrepancy polar sampling ``(r sin theta, r cos theta)`` with
+    ``r = sqrt(-2 ln(1 - u_r))`` and ``theta = (pi/4 if is_d4 else pi/2) * u_t``, quantized
+    directly via ``round(val * (127.0 / sigma_max))`` clipped to ``[0..127]`` (bit-7 == 0).
+    Returns ``(lut_u16[2^lut_bits], lut_s8[2^lut_bits, 2], rms)``.
+    """
+    if isinstance(lut_bits, bool) or not isinstance(lut_bits, (int, np.integer)):
+        raise ValueError(f"lut_bits must be an integer in [1..20], got {lut_bits!r}")
+    lb = int(lut_bits)
+    if lb < 1 or lb > 20:
+        raise ValueError(f"lut_bits must be an integer in [1..20], got {lut_bits!r}")
+    sm = float(sigma_max)
+    if not math.isfinite(sm) or sm <= 0.0:
+        raise ValueError(f"sigma_max must be positive and finite, got {sigma_max!r}")
+    n_lut = 1 << lb
+    g = 1.32471795724474602596
+    k = np.arange(1, n_lut + 1, dtype=np.float64)
+    u_r = np.clip((0.5 + k / g) % 1.0, 0.5 / n_lut, 1.0 - 0.5 / n_lut)
+    u_t = (0.5 + k / (g * g)) % 1.0
+    r = np.sqrt(-2.0 * np.log(1.0 - u_r))
+    theta = ((math.pi / 4.0) if is_d4 else (math.pi / 2.0)) * u_t
+
+    scale = 127.0 / sm
+    c0 = np.clip(np.rint(r * np.sin(theta) * scale), 0.0, 127.0).astype(np.uint8)
+    c1 = np.clip(np.rint(r * np.cos(theta) * scale), 0.0, 127.0).astype(np.uint8)
+    if is_d4:
+        c0, c1 = np.minimum(c0, c1), np.maximum(c0, c1)
+
+    idx = np.arange(n_lut, dtype=np.uint64)
+    perm = np.argsort((idx * np.uint64(int(perm_mul) & 0xFFFFFFFF)) & np.uint64(0xFFFFFFFF))
+    p0 = c0[perm]
+    p1 = c1[perm]
+
+    lut_u16 = np.ascontiguousarray(
+        p0.astype(np.uint16) | (p1.astype(np.uint16) << np.uint16(8)),
+        dtype=np.uint16,
+    )
+    lut_s8 = np.ascontiguousarray(np.stack((p0, p1), axis=-1).astype(np.int8))
+    rms = float(np.sqrt(np.mean(lut_s8.astype(np.float64) ** 2)))
+    return lut_u16, lut_s8, rms
+
+
+_RESONANT_E4M3_8K_F32, _RESONANT_E4M3_8K_RMS = build_v4_hyb_lut(
+    12, is_d4=False, sigma=V4_P1_SIGMA, perm_mul=V4_RESONANT_PERM_MUL
+)[1:]
+_RESONANT_INT8_LUT_SHA256S: Final[frozenset[str]] = frozenset(
+    {
+        _lut_sha256(_build_v4_int8_poc_from_e4m3(_RESONANT_E4M3_8K_F32, _RESONANT_E4M3_8K_RMS)[0]),
+        _lut_sha256(build_v4_int8_lut(12, is_d4=False, sigma_max=V4_INT8_SIGMA_MAX, perm_mul=V4_RESONANT_PERM_MUL)[0]),
+        _lut_sha256(build_v4_int8_lut(11, is_d4=True, sigma_max=V4_INT8_SIGMA_MAX, perm_mul=V4_RESONANT_PERM_MUL)[0]),
+        _lut_sha256(build_v4_int8_lut(10, is_d4=True, sigma_max=V4_INT8_SIGMA_MAX, perm_mul=V4_RESONANT_PERM_MUL)[0]),
+    }
+)
+
+
+def validate_v4_int8_lut(
+    lut_u16: np.ndarray,
+    mode: str | None = None,
+    *,
+    expected_sha256: str | None = None,
+) -> np.ndarray:
+    """Fail-closed validation for a ``HYB-INT8`` (``bvt_pair_int8_v1``) ``u7|u7`` LUT.
+
+    Checks:
+    1. 1D ``uint16`` of length in ``{1024, 2048, 4096}``.
+    2. When ``mode`` is supplied: validates explicit ``sign_xor_mode`` (rejecting legacy
+       ``"pair_msb"``), enforces ``len == 4096`` for ``"hash_msb_d2"`` and ``len in {1024, 2048}``
+       for ``"pair_msb_swap"`` (preventing bit-29 index/swap collision and unswapped-octant bugs).
+    3. Strictly ``(lut_u16 & 0x8080) == 0`` (every byte in ``[0..127]``, bit-7 == 0) required for
+       carry-free 0-safe 2-op SWAR ``s8`` negation.
+    4. Rejects known resonant ``0x9E3779B1`` INT8 LUTs fail-closed.
+    5. Exact SHA-256 match when ``expected_sha256`` is supplied.
+    """
+    arr = np.ascontiguousarray(lut_u16)
+    if arr.dtype != np.uint16 or arr.ndim != 1 or int(arr.shape[0]) not in V4_INT8_VALID_LUT_SIZES:
+        raise ValueError(
+            f"HYB-INT8 LUT must be 1D uint16 of length in {sorted(V4_INT8_VALID_LUT_SIZES)}; "
+            f"got dtype={arr.dtype}, shape={arr.shape}"
+        )
+    if mode is not None:
+        m = validate_v4_sign_xor_mode(mode)
+        n_lut = int(arr.shape[0])
+        if m == V4_SIGN_XOR_HASH_MSB_D2 and n_lut != 4096:
+            raise ValueError(
+                f"HYB-INT8 LUT for mode={m!r} must have 4096 entries (8 KiB D2); got {n_lut}"
+            )
+        if m == V4_SIGN_XOR_PAIR_MSB_SWAP and n_lut not in (1024, 2048):
+            raise ValueError(
+                f"HYB-INT8 LUT for mode={m!r} must have 1024 or 2048 entries (D4); got {n_lut}"
+            )
+    if bool((arr & np.uint16(0x8080)).any()):
+        raise ValueError(
+            "HYB-INT8 LUT violates u7|u7 invariant: (lut_u16 & 0x8080) != 0 "
+            "(every byte must be strictly in [0..127] with bit-7 == 0)"
+        )
+    actual_sha = _lut_sha256(arr)
+    if actual_sha in _RESONANT_INT8_LUT_SHA256S:
+        raise ValueError(
+            f"HYB-INT8 LUT matches forbidden golden-ratio resonant 0x9E3779B1 table "
+            f"(sha256={actual_sha}); use canonical MUL_0xCB622CEC LUTs"
+        )
+    if expected_sha256 is not None:
+        exp = str(expected_sha256).strip().lower()
+        if actual_sha != exp:
+            raise ValueError(f"HYB-INT8 LUT SHA-256 mismatch: {actual_sha} != {exp}")
+    return arr
+
+
+def decode_v4_int8_lut_u16_to_s8(lut_u16: np.ndarray) -> np.ndarray:
+    """Validate and unpack a ``HYB-INT8`` ``u7|u7`` LUT to non-negative ``int8[N_lut, 2]`` in ``[0..127]``."""
+    arr = validate_v4_int8_lut(lut_u16)
+    lo = (arr & np.uint16(0x7F)).astype(np.int8)
+    hi = ((arr >> np.uint16(8)) & np.uint16(0x7F)).astype(np.int8)
+    return np.ascontiguousarray(np.stack((lo, hi), axis=-1), dtype=np.int8)
+
+
+def v4_int8_lut_rms(lut_u16: np.ndarray) -> float:
+    """Return exact float64 RMS of a validated ``HYB-INT8`` ``u7|u7`` LUT."""
+    vals = decode_v4_int8_lut_u16_to_s8(lut_u16).astype(np.float64)
+    return float(np.sqrt(np.mean(vals * vals)))
+
+
+def expand_v4_int8_lut_half2(lut_u16: np.ndarray) -> np.ndarray:
+    """Expand a validated ``HYB-INT8`` ``u7|u7`` LUT to lossless non-negative ``float16[N_lut, 2]``.
+
+    Every integer in ``[-127, 127]`` is exactly representable in IEEE-754 FP16 (``0.0`` error),
+    allowing lossless M=1 FP16 decode via sign-bit XOR on the expanded magnitude pairs.
+    """
+    return np.ascontiguousarray(decode_v4_int8_lut_u16_to_s8(lut_u16).astype(np.float16))
+
+
+# Build & fail-closed verify all 4 canonical HYB-INT8 LUTs at import time
+V4_INT8_8K_D2_POC_U16, V4_INT8_8K_D2_POC_S8, V4_INT8_8K_D2_POC_RMS = build_v4_int8_poc_lut(
+    V4_INT8_SIGMA_MAX
+)
+V4_INT8_8K_D2_POC_U16 = validate_v4_int8_lut(
+    V4_INT8_8K_D2_POC_U16,
+    V4_SIGN_XOR_HASH_MSB_D2,
+    expected_sha256=CANONICAL_V4_INT8_8K_D2_POC_SHA256,
+)
+V4_INT8_8K_D2_POC_SHA256: Final[str] = CANONICAL_V4_INT8_8K_D2_POC_SHA256
+
+V4_INT8_8K_D2_U16, V4_INT8_8K_D2_S8, V4_INT8_8K_D2_RMS = build_v4_int8_lut(
+    12, is_d4=False, sigma_max=V4_INT8_SIGMA_MAX, perm_mul=V4_LUT_PERM_MUL
+)
+V4_INT8_8K_D2_U16 = validate_v4_int8_lut(
+    V4_INT8_8K_D2_U16,
+    V4_SIGN_XOR_HASH_MSB_D2,
+    expected_sha256=CANONICAL_V4_INT8_8K_D2_SHA256,
+)
+V4_INT8_8K_D2_SHA256: Final[str] = CANONICAL_V4_INT8_8K_D2_SHA256
+
+V4_INT8_4K_D4_U16, V4_INT8_4K_D4_S8, V4_INT8_4K_D4_RMS = build_v4_int8_lut(
+    11, is_d4=True, sigma_max=V4_INT8_SIGMA_MAX, perm_mul=V4_LUT_PERM_MUL
+)
+V4_INT8_4K_D4_U16 = validate_v4_int8_lut(
+    V4_INT8_4K_D4_U16,
+    V4_SIGN_XOR_PAIR_MSB_SWAP,
+    expected_sha256=CANONICAL_V4_INT8_4K_D4_SHA256,
+)
+V4_INT8_4K_D4_SHA256: Final[str] = CANONICAL_V4_INT8_4K_D4_SHA256
+
+V4_INT8_2K_D4_U16, V4_INT8_2K_D4_S8, V4_INT8_2K_D4_RMS = build_v4_int8_lut(
+    10, is_d4=True, sigma_max=V4_INT8_SIGMA_MAX, perm_mul=V4_LUT_PERM_MUL
+)
+V4_INT8_2K_D4_U16 = validate_v4_int8_lut(
+    V4_INT8_2K_D4_U16,
+    V4_SIGN_XOR_PAIR_MSB_SWAP,
+    expected_sha256=CANONICAL_V4_INT8_2K_D4_SHA256,
+)
+V4_INT8_2K_D4_SHA256: Final[str] = CANONICAL_V4_INT8_2K_D4_SHA256
+
+
+def default_v4_int8_lut_for_mode(
+    sign_xor_mode: str,
+    *,
+    lut_size: int | None = None,
+    poc: bool = False,
+) -> tuple[np.ndarray, float, str]:
+    """Return canonical ``(lut_u16, lut_rms, sha256)`` for ``HYB-INT8`` mode & size."""
+    m = validate_v4_sign_xor_mode(sign_xor_mode)
+    if isinstance(lut_size, bool):
+        raise ValueError(f"lut_size must be an integer or None, got bool {lut_size!r}")
+    if m == V4_SIGN_XOR_HASH_MSB_D2:
+        if lut_size is not None and int(lut_size) != 4096:
+            raise ValueError(f"sign_xor_mode={m!r} requires lut_size=4096, got {lut_size}")
+        if poc:
+            return (
+                V4_INT8_8K_D2_POC_U16,
+                V4_INT8_8K_D2_POC_RMS,
+                CANONICAL_V4_INT8_8K_D2_POC_SHA256,
+            )
+        return V4_INT8_8K_D2_U16, V4_INT8_8K_D2_RMS, CANONICAL_V4_INT8_8K_D2_SHA256
+    if poc:
+        raise ValueError("HYB-INT8 PoC LUT is only defined for sign_xor_mode='hash_msb_d2'")
+    size = 2048 if lut_size is None else int(lut_size)
+    if size == 2048:
+        return V4_INT8_4K_D4_U16, V4_INT8_4K_D4_RMS, CANONICAL_V4_INT8_4K_D4_SHA256
+    if size == 1024:
+        return V4_INT8_2K_D4_U16, V4_INT8_2K_D4_RMS, CANONICAL_V4_INT8_2K_D4_SHA256
+    raise ValueError(f"sign_xor_mode={m!r} requires lut_size in {{1024, 2048}}, got {lut_size}")
+
+
+def v4_int8_manifest_metadata(
+    lut_u16: np.ndarray | None = None,
+    sign_xor_mode: str = V4_SIGN_XOR_HASH_MSB_D2,
+    *,
+    lut_size: int | None = None,
+    poc: bool = False,
+    rate_ids: tuple[int, ...] | list[int] = V4_RATE_IDS,
+    rate_s_bits: tuple[int, ...] | list[int] = V4_S_BITS_FLAGSHIP,
+) -> dict[str, Any]:
+    """Return canonical manifest metadata fields for a ``HYB-INT8`` (``bvt_pair_int8_v1``) artifact."""
+    m = validate_v4_sign_xor_mode(sign_xor_mode)
+    if lut_u16 is None:
+        lut, rms, sha = default_v4_int8_lut_for_mode(m, lut_size=lut_size, poc=poc)
+    else:
+        if lut_size is not None or poc:
+            raise ValueError(
+                "Cannot combine explicit lut_u16 with lut_size or poc=True in v4_int8_manifest_metadata"
+            )
+        lut = validate_v4_int8_lut(lut_u16, m)
+        rms = v4_int8_lut_rms(lut)
+        sha = _lut_sha256(lut)
+    if not math.isfinite(rms) or rms <= 0.0:
+        raise ValueError(f"HYB-INT8 LUT must have positive finite RMS, got {rms!r}")
+    if any(isinstance(r, bool) for r in rate_ids) or any(isinstance(s, bool) for s in rate_s_bits):
+        raise ValueError("rate_ids and rate_s_bits must contain integers, not booleans")
+    rids = [resolve_v4_rate_id(r) for r in rate_ids]
+    sbs = [int(s) for s in rate_s_bits]
+    if len(rids) != len(sbs) or not rids:
+        raise ValueError("rate_ids and rate_s_bits must be non-empty and equal length")
+    if len(set(rids)) != len(rids):
+        raise ValueError(f"Duplicate rate_ids are not allowed: {rids}")
+    k_steps: list[int] = []
+    for r, s in zip(rids, sbs):
+        sp = V4_RATE_SPECS[r]
+        _validate_v4_s_bits_for_rate(sp, s)
+        k_steps.append(sp.k_step)
+    return {
+        "codec_token": V4_INT8_CODEC_TOKEN,
+        "codec_contract": V4_INT8_CODEC_CONTRACT,
+        "tile_layout": V4_TILE_LAYOUT,
+        "sign_xor_mode": m,
+        "row_scale_mode": V4_INT8_ROW_SCALE_MODE,
+        "lut_entries": int(lut.shape[0]),
+        "lut_rms": rms,
+        "lut_sha256": sha,
+        "rate_ids": rids,
+        "rate_k_step": k_steps,
+        "rate_s_bits": sbs,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 3. D = 64 Circular Bitstream & Window Decode (L <= 18+ uint32/uint64 safe)
 # ---------------------------------------------------------------------------
 
@@ -601,6 +930,60 @@ def decode_v4_windows_i8(
     return np.ascontiguousarray(np.stack((out0, out1), axis=-1).astype(np.int8))
 
 
+def decode_v4_int8_windows_s8(
+    wins: np.ndarray,
+    lut_u16: np.ndarray,
+    sign_xor_mode: str,
+) -> np.ndarray:
+    """Exact 2-op carry-free 0-safe SWAR ``s8`` window decoder for ``HYB-INT8`` (``bvt_pair_int8_v1``).
+
+    - ``h = (wins * HYB_HMUL + HYB_HADD) & 0xFFFFFFFF``
+    - ``idx = (h >> 18) & (N_LUT - 1)`` (inferred automatically from ``len(lut_u16) in {1024, 2048, 4096}``)
+    - ``p = lut_u16[idx]``; if ``sign_xor_mode == "pair_msb_swap"`` and ``(h >> 29) & 1``:
+      byte-swap ``p = ((p >> 8) | (p << 8)) & 0xFFFF``
+    - Carry-free 0-safe SWAR negation (requires ``(lut_u16 & 0x8080) == 0``):
+      ``m01 = ((h >> 30) * 0x0081) & 0x0101``
+      ``bias = 0x8080 - m01``
+      ``s8x2 = ((p + bias) ^ bias) & 0xFFFF``
+    Returns signed ``int8[..., 2]`` in ``[-127..+127]`` (exact ``-0 == 0``, zero ``-128`` overflow).
+    """
+    m = validate_v4_sign_xor_mode(sign_xor_mode)
+    lut = validate_v4_int8_lut(lut_u16, m)
+    h = _hyb_hash_u32(wins)
+    idx_mask = np.uint32(int(lut.shape[0]) - 1)
+    idx = (h >> np.uint32(18)) & idx_mask
+    p = lut[idx].astype(np.uint32)
+    if m == V4_SIGN_XOR_PAIR_MSB_SWAP:
+        swap = ((h >> np.uint32(29)) & np.uint32(1)) != 0
+        p = np.where(swap, ((p >> np.uint32(8)) | (p << np.uint32(8))) & np.uint32(0xFFFF), p)
+    m01 = ((h >> np.uint32(30)) * np.uint32(0x0081)) & np.uint32(0x0101)
+    bias = np.uint32(0x8080) - m01
+    s8x2 = ((p + bias) ^ bias) & np.uint32(0xFFFF)
+    out = np.empty((*s8x2.shape, 2), dtype=np.int8)
+    out[..., 0] = (s8x2 & np.uint32(0xFF)).astype(np.uint8).view(np.int8)
+    out[..., 1] = ((s8x2 >> np.uint32(8)) & np.uint32(0xFF)).astype(np.uint8).view(np.int8)
+    return out
+
+
+def decode_v4_int8_windows_f32(
+    wins: np.ndarray,
+    lut_u16: np.ndarray,
+    sign_xor_mode: str,
+    *,
+    unit_rms: bool = False,
+    lut_rms: float | None = None,
+) -> np.ndarray:
+    """Decode ``HYB-INT8`` windows to ``float32[..., 2]`` (raw ``s8`` by default, or unit-RMS ``s8 / lut_rms``)."""
+    s8 = decode_v4_int8_windows_s8(wins, lut_u16, sign_xor_mode)
+    vals = s8.astype(np.float32)
+    if not unit_rms:
+        return vals
+    rms = v4_int8_lut_rms(lut_u16) if lut_rms is None else float(lut_rms)
+    if not math.isfinite(rms) or rms <= 0.0:
+        raise ValueError(f"lut_rms must be positive and finite, got {rms!r}")
+    return np.ascontiguousarray(vals / np.float32(rms), dtype=np.float32)
+
+
 # ---------------------------------------------------------------------------
 # 4. Exact (4 rows x K=32) [t4, ni, 8] Coordinate Transform & Superblock Unpack
 # ---------------------------------------------------------------------------
@@ -781,6 +1164,113 @@ def unpack_v4_superblocks_to_f32(
     for b in range(n_k32_active):
         out[:, 32 * b : 32 * (b + 1)] = unpack_v4_rings_to_block32(pairs[:, b, :, :], rows=N_out)
     return out
+
+
+def unpack_v4_int8_superblocks_to_s8(
+    superblocks_u32: np.ndarray,
+    rate_id: int | str,
+    *,
+    lut_u16: np.ndarray | None = None,
+    sign_xor_mode: str = V4_SIGN_XOR_HASH_MSB_D2,
+    s_bits: int | None = None,
+    flagship_s_bits: bool = True,
+    rows: int | None = None,
+    cols: int | None = None,
+    guard_k32_b: bool = False,
+    pad_k64: bool = True,
+) -> np.ndarray:
+    """Decode ``HYB-INT8`` superblocks ``[N_pad/32, n_k32, 8, 2*k_step] uint32`` to signed ``int8[N, K]``.
+
+    Returns unscaled signed ``int8`` weights in ``[-127..+127]`` (exact ``-0 == 0``, zero ``-128``).
+    To dequantize rotated weights under ``unit_rms_fp16`` row scales:
+    ``W_rot = s8.astype(np.float32) * (row_scale_fp16.astype(np.float32) / np.float32(lut_rms))[:, None]``.
+    """
+    sp = v4_rate_spec(rate_id)
+    m = validate_v4_sign_xor_mode(sign_xor_mode)
+    sb = _validate_v4_s_bits_for_rate(
+        sp,
+        v4_default_s_bits(sp.rate_id, flagship=flagship_s_bits) if s_bits is None else s_bits,
+    )
+    if lut_u16 is None:
+        lut, _, _ = default_v4_int8_lut_for_mode(m)
+    else:
+        lut = validate_v4_int8_lut(lut_u16, m)
+
+    arr = np.ascontiguousarray(superblocks_u32, dtype=np.uint32)
+    if arr.ndim != 4 or arr.shape[0] <= 0 or arr.shape[1] <= 0 or arr.shape[2] != 8 or arr.shape[3] != sp.ring_words:
+        raise ValueError(
+            f"Expected superblocks_u32[N_pad/32, n_k32, 8, {sp.ring_words}], got shape {arr.shape}"
+        )
+    n_n32, n_k32, _, _ = arr.shape
+    if pad_k64 and (n_k32 % 2) != 0:
+        raise ValueError(
+            f"pad_k64=True requires even superblock K32 stride (got {n_k32}); "
+            "pass pad_k64=False for compact K//32 superblocks or call pad_v4_k64_superblocks()"
+        )
+    N_pad = n_n32 * 32
+    K_pad = n_k32 * 32
+    N_out = N_pad if rows is None else int(rows)
+    if cols is None:
+        K_out = K_pad - 32 if (pad_k64 and guard_k32_b) else K_pad
+    else:
+        K_out = int(cols)
+    if N_out <= 0 or N_out > N_pad:
+        raise ValueError(f"rows={N_out} out of valid range (0, {N_pad}]")
+    if K_out <= 0 or K_out > K_pad or (K_out % 32) != 0:
+        raise ValueError(f"cols={K_out} must be a positive multiple of 32 <= {K_pad}")
+
+    n_k32_active = K_out // 32
+    active = arr[:, :n_k32_active, :, :]
+    wins = extract_v4_windows_u32(active, sp.k_step, sb, D=V4_RING_D)
+    pairs = decode_v4_int8_windows_s8(wins, lut, m).reshape(n_n32, n_k32_active, 8, 128)
+
+    out = np.empty((N_out, K_out), dtype=np.int8)
+    for b in range(n_k32_active):
+        out[:, 32 * b : 32 * (b + 1)] = unpack_v4_rings_to_block32(pairs[:, b, :, :], rows=N_out)
+    return out
+
+
+def unpack_v4_int8_superblocks_to_f32(
+    superblocks_u32: np.ndarray,
+    rate_id: int | str,
+    *,
+    lut_u16: np.ndarray | None = None,
+    sign_xor_mode: str = V4_SIGN_XOR_HASH_MSB_D2,
+    s_bits: int | None = None,
+    flagship_s_bits: bool = True,
+    rows: int | None = None,
+    cols: int | None = None,
+    guard_k32_b: bool = False,
+    pad_k64: bool = True,
+    unit_rms: bool = True,
+    lut_rms: float | None = None,
+) -> np.ndarray:
+    """Decode ``HYB-INT8`` superblocks to ``float32[N, K]`` (unit-RMS ``s8 / lut_rms`` by default, or unscaled ``s8``)."""
+    m = validate_v4_sign_xor_mode(sign_xor_mode)
+    if lut_u16 is None:
+        lut, default_rms, _ = default_v4_int8_lut_for_mode(m)
+    else:
+        lut = validate_v4_int8_lut(lut_u16, m)
+        default_rms = v4_int8_lut_rms(lut)
+    s8 = unpack_v4_int8_superblocks_to_s8(
+        superblocks_u32,
+        rate_id,
+        lut_u16=lut,
+        sign_xor_mode=m,
+        s_bits=s_bits,
+        flagship_s_bits=flagship_s_bits,
+        rows=rows,
+        cols=cols,
+        guard_k32_b=guard_k32_b,
+        pad_k64=pad_k64,
+    )
+    vals = s8.astype(np.float32)
+    if not unit_rms:
+        return vals
+    rms = default_rms if lut_rms is None else float(lut_rms)
+    if not math.isfinite(rms) or rms <= 0.0:
+        raise ValueError(f"lut_rms must be positive and finite, got {rms!r}")
+    return np.ascontiguousarray(vals / np.float32(rms), dtype=np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -978,8 +1468,13 @@ def shard_v4_tp1_moe_to_tp2(
     inter_full: int,
     gated: bool = True,
     apply_h128: bool = True,
+    codec_token: str = V4_E4M3_CODEC_TOKEN,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Bit-exact ``hyb_n32k64`` TP1 -> TP2 MoE layer sharder (enforces ``I_local % 128 == 0`` when ``apply_h128=True``)."""
+    if codec_token not in (V4_E4M3_CODEC_TOKEN, V4_INT8_CODEC_TOKEN):
+        raise ValueError(
+            f"Unsupported codec_token={codec_token!r}; expected {V4_E4M3_CODEC_TOKEN!r} or {V4_INT8_CODEC_TOKEN!r}"
+        )
     if hidden_in <= 0 or (hidden_in % 128) != 0:
         raise ValueError(f"BVT v4 TP2 MoE requires hidden_in (K) % 128 == 0, got {hidden_in}")
     req_full = 256 if apply_h128 else 128
@@ -1093,7 +1588,10 @@ def shard_v4_tp1_moe_to_tp2(
             out0[sb_key] = sb_arr.copy()
             out1[sb_key] = sb_arr.copy()
     if "codebook_lut_u16" in tp1_layer:
-        lut = _validate_nonneg_v4_lut_any_size(tp1_layer["codebook_lut_u16"])
+        if codec_token == V4_INT8_CODEC_TOKEN:
+            lut = validate_v4_int8_lut(tp1_layer["codebook_lut_u16"])
+        else:
+            lut = _validate_nonneg_v4_lut_any_size(tp1_layer["codebook_lut_u16"])
         out0["codebook_lut_u16"] = lut.copy()
         out1["codebook_lut_u16"] = lut.copy()
     return out0, out1
@@ -1107,8 +1605,13 @@ def unshard_v4_tp2_moe_to_tp1(
     inter_local: int,
     gated: bool = True,
     apply_h128: bool = True,
+    codec_token: str = V4_E4M3_CODEC_TOKEN,
 ) -> dict[str, np.ndarray]:
     """Bit-exact ``hyb_n32k64`` TP2 -> TP1 MoE layer unsharder (enforces ``I_local % 128 == 0`` when ``apply_h128=True``)."""
+    if codec_token not in (V4_E4M3_CODEC_TOKEN, V4_INT8_CODEC_TOKEN):
+        raise ValueError(
+            f"Unsupported codec_token={codec_token!r}; expected {V4_E4M3_CODEC_TOKEN!r} or {V4_INT8_CODEC_TOKEN!r}"
+        )
     if hidden_in <= 0 or (hidden_in % 128) != 0:
         raise ValueError(f"BVT v4 TP2 MoE requires hidden_in (K) % 128 == 0, got {hidden_in}")
     req_loc = 128 if apply_h128 else 64
@@ -1229,8 +1732,12 @@ def unshard_v4_tp2_moe_to_tp1(
     if has_lut0 != has_lut1:
         raise ValueError("codebook_lut_u16 must be present in both rank 0 and rank 1 or neither")
     if has_lut0 and has_lut1:
-        lut0 = _validate_nonneg_v4_lut_any_size(rank0_layer["codebook_lut_u16"])
-        lut1 = _validate_nonneg_v4_lut_any_size(rank1_layer["codebook_lut_u16"])
+        if codec_token == V4_INT8_CODEC_TOKEN:
+            lut0 = validate_v4_int8_lut(rank0_layer["codebook_lut_u16"])
+            lut1 = validate_v4_int8_lut(rank1_layer["codebook_lut_u16"])
+        else:
+            lut0 = _validate_nonneg_v4_lut_any_size(rank0_layer["codebook_lut_u16"])
+            lut1 = _validate_nonneg_v4_lut_any_size(rank1_layer["codebook_lut_u16"])
         if not np.array_equal(lut0, lut1):
             raise ValueError("Rank 0 and rank 1 codebook_lut_u16 tensors do not match")
         out["codebook_lut_u16"] = lut0.copy()
@@ -1242,6 +1749,9 @@ def unshard_v4_tp2_moe_to_tp1(
 # ---------------------------------------------------------------------------
 
 _V4_WIN_TABLE_CACHE: dict[tuple[str, str, int, float], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+_V4_INT8_WIN_TABLE_CACHE: dict[
+    tuple[str, str, int, float], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+] = {}
 _V4_VITERBI_GENERAL_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
 
@@ -1264,6 +1774,27 @@ def _get_v4_window_table(
     sq1 = np.ascontiguousarray(unit[:, 1] * unit[:, 1], dtype=np.float32)
     _V4_WIN_TABLE_CACHE[key] = (unit, sq0, sq1)
     return unit, sq0, sq1
+
+
+def _get_v4_int8_window_table(
+    lut_u16: np.ndarray,
+    sign_xor_mode: str,
+    L: int,
+    lut_rms: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return cached ``(win_vals_unit[2^L, 2] f32, win_vals_s8[2^L, 2] i8, lut0_sq, lut1_sq)``."""
+    sha = _lut_sha256(lut_u16)
+    key = (sha, sign_xor_mode, int(L), round(float(lut_rms), 8))
+    cached = _V4_INT8_WIN_TABLE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    wins = np.arange(1 << int(L), dtype=np.uint32)
+    raw_s8 = decode_v4_int8_windows_s8(wins, lut_u16, sign_xor_mode)
+    unit = np.ascontiguousarray(raw_s8.astype(np.float32) / np.float32(lut_rms), dtype=np.float32)
+    sq0 = np.ascontiguousarray(unit[:, 0] * unit[:, 0], dtype=np.float32)
+    sq1 = np.ascontiguousarray(unit[:, 1] * unit[:, 1], dtype=np.float32)
+    _V4_INT8_WIN_TABLE_CACHE[key] = (unit, raw_s8, sq0, sq1)
+    return unit, raw_s8, sq0, sq1
 
 
 def _get_v4_viterbi_general_tables(k_step: int, s_bits: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1353,59 +1884,31 @@ def _compute_step_edges_f32(
     return eb[None, :] + xb_t @ wt
 
 
-def quant_ring64_v4_wava(
-    targets_128: np.ndarray,
+def _run_ring64_v4_wava_core(
+    tb: np.ndarray,
     h_weights_128: np.ndarray | None,
-    k_step: int,
-    s_bits: int,
-    lut_u16: np.ndarray,
-    sign_xor_mode: str,
-    lut_rms: float | None = None,
+    ks: int,
+    sb: int,
+    win_vals: np.ndarray,
+    lut0_sq: np.ndarray,
+    lut1_sq: np.ndarray,
     *,
-    wava_revs: int = 2,
-    top_k_fallback: int = 8,
-    return_v_steps: bool = True,
+    wava_revs: int,
+    top_k_fallback: int,
+    return_v_steps: bool,
+    out_table: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Vectorized NumPy ``O(S)`` circular ``D=64`` WAVA encoder with 100% cycle closure.
-
-    Uses zero-copy broadcast Viterbi steps whenever ``s_bits >= k_step`` (all Fast & Flagship
-    ``R150..R400`` rates plus ``L=17, 18``), parallel all-``S`` closure verification, and Top-``K``
-    anchored exact cycle fallback guaranteeing ``s_end == s_start`` and ``0.0`` bit-exact roundtrip
-    through :func:`pack_v4_ring_u32` -> :func:`extract_v4_windows_u32` -> :func:`decode_v4_windows_f32`.
-
-    Returns ``(Q_unit[N_rings, 128] float32, v_steps[N_rings, 64] uint8)``.
-    """
-    m = validate_v4_sign_xor_mode(sign_xor_mode)
-    lut = validate_v4_lut_u16(lut_u16, m)
-    ks = int(k_step)
-    sb = int(s_bits)
-    L = sb + ks
-    if ks < 1 or ks > 8 or sb < 1 or L > 20:
-        raise ValueError(f"Unsupported (k_step={ks}, s_bits={sb}, L={L}) for D=64 WAVA")
-    if lut_rms is None:
-        lf = decode_v4_lut_u16_to_f32(lut).astype(np.float64)
-        rms = float(np.sqrt(np.mean(lf * lf)))
-    else:
-        rms = float(lut_rms)
-    if rms <= 0.0:
-        raise ValueError(f"lut_rms must be positive, got {rms}")
-
-    tb = np.ascontiguousarray(targets_128, dtype=np.float32)
-    if tb.ndim != 2 or tb.shape[1] != 128:
-        raise ValueError(f"Expected targets_128[N_rings, 128], got shape {tb.shape}")
-    if not bool(np.isfinite(tb).all()):
-        raise ValueError("targets_128 must contain only finite values")
+    """Shared vectorized ``O(S)`` circular ``D=64`` WAVA DP with 100% cycle closure."""
     N = int(tb.shape[0])
+    emit_tbl = win_vals if out_table is None else out_table
     if N == 0:
-        q_empty = np.empty((0, 128), dtype=np.float32)
+        q_empty = np.empty((0, 128), dtype=emit_tbl.dtype)
         v_empty = np.empty((0, V4_RING_D), dtype=np.uint8) if return_v_steps else None
         return q_empty, v_empty
 
     hd_norm = _normalize_h128_np(h_weights_128, N)
     h_per_row = hd_norm.ndim == 2
     h_pairs_shared = None if h_per_row else hd_norm.reshape(V4_RING_D, 2)
-
-    win_vals, lut0_sq, lut1_sq = _get_v4_window_table(lut, m, L, rms)
     lut0, lut1 = win_vals[:, 0], win_vals[:, 1]
 
     S = 1 << sb
@@ -1421,7 +1924,7 @@ def quant_ring64_v4_wava(
         n_hi = 0
         in_sp_gen, in_w_gen, in_v_gen = _get_v4_viterbi_general_tables(ks, sb)
 
-    Q_out = np.empty((N, 128), dtype=np.float32)
+    Q_out = np.empty((N, 128), dtype=emit_tbl.dtype)
     V_out = np.empty((N, V4_RING_D), dtype=np.uint8) if return_v_steps else None
     chunk = 16 if (S * B) <= 32768 else 8
     n_revs = max(1, int(wava_revs))
@@ -1578,11 +2081,121 @@ def quant_ring64_v4_wava(
                 w_seq[b_sl] = wb
                 v_seq[b_sl] = vb
 
-        Q_out[i0:i1] = win_vals[w_seq].reshape(C, 128)
+        Q_out[i0:i1] = emit_tbl[w_seq].reshape(C, 128)
         if V_out is not None:
             V_out[i0:i1] = v_seq.astype(np.uint8)
 
     return Q_out, V_out
+
+
+def quant_ring64_v4_wava(
+    targets_128: np.ndarray,
+    h_weights_128: np.ndarray | None,
+    k_step: int,
+    s_bits: int,
+    lut_u16: np.ndarray,
+    sign_xor_mode: str,
+    lut_rms: float | None = None,
+    *,
+    wava_revs: int = 2,
+    top_k_fallback: int = 8,
+    return_v_steps: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Vectorized NumPy ``O(S)`` circular ``D=64`` WAVA encoder with 100% cycle closure.
+
+    Uses zero-copy broadcast Viterbi steps whenever ``s_bits >= k_step`` (all Fast & Flagship
+    ``R150..R400`` rates plus ``L=17, 18``), parallel all-``S`` closure verification, and Top-``K``
+    anchored exact cycle fallback guaranteeing ``s_end == s_start`` and ``0.0`` bit-exact roundtrip
+    through :func:`pack_v4_ring_u32` -> :func:`extract_v4_windows_u32` -> :func:`decode_v4_windows_f32`.
+
+    Returns ``(Q_unit[N_rings, 128] float32, v_steps[N_rings, 64] uint8)``.
+    """
+    m = validate_v4_sign_xor_mode(sign_xor_mode)
+    lut = validate_v4_lut_u16(lut_u16, m)
+    ks = int(k_step)
+    sb = int(s_bits)
+    L = sb + ks
+    if ks < 1 or ks > 8 or sb < 1 or L > 20:
+        raise ValueError(f"Unsupported (k_step={ks}, s_bits={sb}, L={L}) for D=64 WAVA")
+    if lut_rms is None:
+        lf = decode_v4_lut_u16_to_f32(lut).astype(np.float64)
+        rms = float(np.sqrt(np.mean(lf * lf)))
+    else:
+        rms = float(lut_rms)
+    if rms <= 0.0:
+        raise ValueError(f"lut_rms must be positive, got {rms}")
+
+    tb = np.ascontiguousarray(targets_128, dtype=np.float32)
+    if tb.ndim != 2 or tb.shape[1] != 128:
+        raise ValueError(f"Expected targets_128[N_rings, 128], got shape {tb.shape}")
+    if not bool(np.isfinite(tb).all()):
+        raise ValueError("targets_128 must contain only finite values")
+
+    win_vals, lut0_sq, lut1_sq = _get_v4_window_table(lut, m, L, rms)
+    return _run_ring64_v4_wava_core(
+        tb,
+        h_weights_128,
+        ks,
+        sb,
+        win_vals,
+        lut0_sq,
+        lut1_sq,
+        wava_revs=wava_revs,
+        top_k_fallback=top_k_fallback,
+        return_v_steps=return_v_steps,
+    )
+
+
+def quant_ring64_v4_int8_wava(
+    targets_128: np.ndarray,
+    h_weights_128: np.ndarray | None,
+    k_step: int,
+    s_bits: int,
+    lut_u16: np.ndarray,
+    sign_xor_mode: str,
+    lut_rms: float | None = None,
+    *,
+    wava_revs: int = 2,
+    top_k_fallback: int = 8,
+    return_v_steps: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Vectorized NumPy ``O(S)`` circular ``D=64`` WAVA encoder for ``HYB-INT8`` (``bvt_pair_int8_v1``).
+
+    Returns exact signed ``(Q_s8[N_rings, 128] int8, v_steps[N_rings, 64] uint8)`` with 100% cycle
+    closure and bit-exact roundtrip through :func:`pack_v4_ring_u32` -> :func:`extract_v4_windows_u32`
+    -> :func:`decode_v4_int8_windows_s8`.
+    """
+    m = validate_v4_sign_xor_mode(sign_xor_mode)
+    lut = validate_v4_int8_lut(lut_u16, m)
+    ks = int(k_step)
+    sb = int(s_bits)
+    L = sb + ks
+    if ks < 1 or ks > 8 or sb < 1 or L > 20:
+        raise ValueError(f"Unsupported (k_step={ks}, s_bits={sb}, L={L}) for D=64 HYB-INT8 WAVA")
+    rms = v4_int8_lut_rms(lut) if lut_rms is None else float(lut_rms)
+    if not math.isfinite(rms) or rms <= 0.0:
+        raise ValueError(f"lut_rms must be positive and finite, got {rms!r}")
+
+    tb = np.ascontiguousarray(targets_128, dtype=np.float32)
+    if tb.ndim != 2 or tb.shape[1] != 128:
+        raise ValueError(f"Expected targets_128[N_rings, 128], got shape {tb.shape}")
+    if not bool(np.isfinite(tb).all()):
+        raise ValueError("targets_128 must contain only finite values")
+
+    win_vals, win_s8, lut0_sq, lut1_sq = _get_v4_int8_window_table(lut, m, L, rms)
+    return _run_ring64_v4_wava_core(
+        tb,
+        h_weights_128,
+        ks,
+        sb,
+        win_vals,
+        lut0_sq,
+        lut1_sq,
+        wava_revs=wava_revs,
+        top_k_fallback=top_k_fallback,
+        return_v_steps=return_v_steps,
+        out_table=win_s8,
+    )
 
 
 def prepare_v4_ldlq_chol(
@@ -2077,13 +2690,254 @@ def encode_sinter_v4_vernier_matrix(
     }
 
 
+def quantize_matrix_v4_int8(
+    W: np.ndarray,
+    rate_id: int | str,
+    *,
+    sign_xor_mode: str = V4_SIGN_XOR_HASH_MSB_D2,
+    s_bits: int | None = None,
+    H_in: np.ndarray | None = None,
+    U_chol: np.ndarray | None = None,
+    lut_u16: np.ndarray | None = None,
+    lut_size: int | None = None,
+    poc: bool = False,
+    scale_iters: int = 2,
+    wava_revs: int = 2,
+    top_k_fallback: int = 8,
+    flagship_s_bits: bool = True,
+    damp: float = 0.03,
+    apply_h128: bool = True,
+    pad_k64: bool = True,
+) -> dict[str, Any]:
+    """Encode ``W[N, K]`` to ``HYB-INT8`` (``bvt_pair_int8_v1``) ``hyb_n32k64`` superblocks.
+
+    Uses Block-32 correlated-Hessian LDLQ + circular ``D=64`` WAVA with ``unit_rms_fp16`` row
+    scales (on-disk ``row_scale_fp16`` stores ``rms(W_rot[n])``, NOT pre-divided by ``lut_rms``,
+    preventing FP16 subnormal collapse on small-magnitude weights).
+
+    Dequantized rotated weight contract:
+    ``W_rot_hat = Q_s8.astype(np.float32) * (row_scale_fp16.astype(np.float32) / np.float32(lut_rms))[:, None]``.
+
+    Performs fail-closed non-finite input rejection and an explicit bit-exact unpack verification
+    (active even under ``python3 -O``).
+    """
+    if isinstance(scale_iters, bool) or int(scale_iters) <= 0:
+        raise ValueError(f"scale_iters must be a positive integer, got {scale_iters}")
+    sp = v4_rate_spec(rate_id)
+    m = validate_v4_sign_xor_mode(sign_xor_mode)
+    sb = _validate_v4_s_bits_for_rate(
+        sp,
+        v4_default_s_bits(sp.rate_id, flagship=flagship_s_bits) if s_bits is None else s_bits,
+    )
+
+    if lut_u16 is None:
+        lut, lut_rms, lut_sha = default_v4_int8_lut_for_mode(m, lut_size=lut_size, poc=poc)
+    else:
+        if lut_size is not None or poc:
+            raise ValueError(
+                "Cannot combine explicit lut_u16 with lut_size or poc=True in quantize_matrix_v4_int8"
+            )
+        lut = validate_v4_int8_lut(lut_u16, m)
+        lut_rms = v4_int8_lut_rms(lut)
+        lut_sha = _lut_sha256(lut)
+    if not math.isfinite(lut_rms) or lut_rms <= 0.0:
+        raise ValueError(f"HYB-INT8 LUT must have positive finite RMS, got {lut_rms!r}")
+
+    Wf = np.ascontiguousarray(W, dtype=np.float32)
+    if Wf.ndim != 2:
+        raise ValueError(f"Expected 2D weight matrix W[N, K], got shape {Wf.shape}")
+    if not bool(np.isfinite(Wf).all()):
+        raise ValueError("Weight matrix W must contain only finite values")
+    N, K = int(Wf.shape[0]), int(Wf.shape[1])
+    if N <= 0 or K <= 0 or (K % 32) != 0:
+        raise ValueError(f"Expected N > 0 and K % 32 == 0, got {(N, K)}")
+    if apply_h128 and (K % 128) != 0:
+        raise ValueError(
+            f"apply_h128=True requires K % 128 == 0 (got K={K}); "
+            "pass apply_h128=False for K % 64 == 32 tail shapes"
+        )
+
+    W_rot = fwht128_np(Wf) if apply_h128 else Wf.copy()
+
+    if U_chol is not None:
+        U = np.ascontiguousarray(U_chol, dtype=np.float32)
+        if not bool(np.isfinite(U).all()):
+            raise ValueError("U_chol must contain only finite values")
+        if H_in is not None:
+            _, H_rot = prepare_v4_ldlq_chol(H_in, K, damp=damp, apply_h128=apply_h128)
+        else:
+            H_rot = None
+    else:
+        U, H_rot = prepare_v4_ldlq_chol(H_in, K, damp=damp, apply_h128=apply_h128)
+        if H_in is None:
+            H_rot = None
+
+    u_bb_invs, h_rings, h_diag = _prepare_v4_ldlq_blocks(U, K)
+    n_blk = K // 32
+    N_pad = ((N + 31) // 32) * 32
+    n_n32 = N_pad // 32
+    ring_row_mask = (
+        pack_block32_to_v4_rings(np.ones((N, 32), dtype=np.float32)) if N_pad != N else None
+    )
+
+    # unit_rms_fp16 scale: stores rms(W_rot[n]) directly (NOT pre-divided by lut_rms)
+    h_w64 = h_diag.astype(np.float64) / max(float(np.mean(h_diag.astype(np.float64))), 1e-12)
+    W_rot64 = W_rot.astype(np.float64)
+    rms_row = np.sqrt(np.maximum(np.mean((W_rot64 * W_rot64) * h_w64[None, :], axis=1), 1e-30))
+    row_scale = np.clip(rms_row, float(_V4_FP16_MIN), float(_V4_FP16_MAX)).astype(np.float16).astype(
+        np.float32
+    )
+
+    Q_s8_full = np.empty((N, K), dtype=np.int8)
+    v_blocks = np.empty((n_blk, n_n32 * 8, V4_RING_D), dtype=np.uint8)
+    n_iters = int(scale_iters)
+    f_rms = np.float32(lut_rms)
+    H_rot64 = H_rot.astype(np.float64) if H_rot is not None else None
+
+    for it in range(n_iters):
+        last_it = it == n_iters - 1
+        W_work = W_rot.copy()
+        eff_scale = row_scale / f_rms
+        for b in range(n_blk):
+            c0, c1 = 32 * b, 32 * (b + 1)
+            # Unit-RMS target for WAVA: W_work / row_scale (since row_scale is unit-RMS)
+            target_blk = W_work[:, c0:c1] / row_scale[:, None]
+            r_in = pack_block32_to_v4_rings(target_blk)
+            h_ring_b = h_rings[b] if ring_row_mask is None else (h_rings[b][None, :] * ring_row_mask)
+            q_s8_r, v_r = quant_ring64_v4_int8_wava(
+                r_in,
+                h_ring_b,
+                sp.k_step,
+                sb,
+                lut,
+                m,
+                lut_rms,
+                wava_revs=wava_revs,
+                top_k_fallback=top_k_fallback,
+                return_v_steps=last_it,
+            )
+            if last_it and v_r is not None:
+                v_blocks[b] = v_r
+            q_s8_blk = unpack_v4_rings_to_block32(q_s8_r, rows=N)
+            Q_s8_full[:, c0:c1] = q_s8_blk
+            if b + 1 < n_blk:
+                err = W_work[:, c0:c1] - q_s8_blk.astype(np.float32) * eff_scale[:, None]
+                err_u = err @ u_bb_invs[b]
+                W_work[:, c1:] -= err_u @ U[c0:c1, c1:]
+
+        Q_unit64 = Q_s8_full.astype(np.float64) / float(lut_rms)
+        if H_rot64 is not None:
+            QH = Q_unit64 @ H_rot64
+            num = np.sum(W_rot64 * QH, axis=1)
+            den = np.sum(Q_unit64 * QH, axis=1)
+        else:
+            num = np.sum(W_rot64 * Q_unit64, axis=1)
+            den = np.sum(Q_unit64 * Q_unit64, axis=1)
+        rs_opt = np.where(
+            den < 1e-18,
+            row_scale.astype(np.float64),
+            np.clip(num / np.maximum(den, 1e-18), float(_V4_FP16_MIN), float(_V4_FP16_MAX)),
+        )
+        row_scale = np.clip(rs_opt, float(_V4_FP16_MIN), float(_V4_FP16_MAX)).astype(np.float16).astype(
+            np.float32
+        )
+
+    row_scale_fp16 = np.ascontiguousarray(
+        np.clip(row_scale, _V4_FP16_MIN, _V4_FP16_MAX).astype(np.float16)
+    )
+    superblocks_u32, guard_k32_b = _pack_blocks_v_to_superblocks(
+        v_blocks, sp.k_step, sb, n_n32, n_blk, pad_k64=pad_k64
+    )
+
+    # Explicit bit-exact unpack verification (fail-closed, active even under python3 -O)
+    s8_check = unpack_v4_int8_superblocks_to_s8(
+        superblocks_u32,
+        sp.rate_id,
+        lut_u16=lut,
+        sign_xor_mode=m,
+        s_bits=sb,
+        rows=N,
+        cols=K,
+        guard_k32_b=guard_k32_b,
+        pad_k64=pad_k64,
+    )
+    if not np.array_equal(s8_check, Q_s8_full):
+        raise RuntimeError(
+            "HYB-INT8 bit-exact unpack check failed: unpacked s8 weights differ from encoded Q_s8"
+        )
+
+    eff_scale_f32 = row_scale_fp16.astype(np.float32) / f_rms
+    W_hat_rot = Q_s8_full.astype(np.float32) * eff_scale_f32[:, None]
+    W_hat = fwht128_np(W_hat_rot) if apply_h128 else W_hat_rot
+
+    sig_pow = float(np.mean(Wf.astype(np.float64) ** 2))
+    err_pow = float(np.mean((Wf.astype(np.float64) - W_hat.astype(np.float64)) ** 2))
+    nmse = err_pow / max(sig_pow, 1e-30)
+    sqnr_db = 10.0 * math.log10(max(sig_pow, 1e-30) / max(err_pow, 1e-30))
+
+    return {
+        "abi": V4_ABI_VERSION,
+        "codec_token": V4_INT8_CODEC_TOKEN,
+        "codec_contract": V4_INT8_CODEC_CONTRACT,
+        "row_scale_mode": V4_INT8_ROW_SCALE_MODE,
+        "tile_layout": V4_TILE_LAYOUT,
+        "rate_id": sp.rate_id,
+        "rate_name": sp.name,
+        "bpw": sp.bpw,
+        "k_step": sp.k_step,
+        "s_bits": sb,
+        "sign_xor_mode": m,
+        "lut_entries": int(lut.shape[0]),
+        "lut_sha256": lut_sha,
+        "lut_rms": lut_rms,
+        "rows": N,
+        "cols": K,
+        "guard_k32_b": guard_k32_b,
+        "pad_k64": bool(pad_k64),
+        "apply_h128": bool(apply_h128),
+        "superblocks_u32": superblocks_u32,
+        "row_scale_fp16": row_scale_fp16,
+        "Q_s8": Q_s8_full,
+        "W_hat": W_hat,
+        "nmse": nmse,
+        "sqnr_db": sqnr_db,
+    }
+
+
 __all__ = [
+    "CANONICAL_V4_INT8_2K_D4_SHA256",
+    "CANONICAL_V4_INT8_4K_D4_SHA256",
+    "CANONICAL_V4_INT8_8K_D2_POC_SHA256",
+    "CANONICAL_V4_INT8_8K_D2_SHA256",
+    "CANONICAL_V4_INT8_LUT_SHA256S_BY_MODE",
     "CANONICAL_V4_P1_4K_D4_SHA256",
     "CANONICAL_V4_P1_8K_D2_SHA256",
     "CANONICAL_V4_P2_4K_D4_SHA256",
     "HYB_HADD",
     "HYB_HMUL",
     "V4_ABI_VERSION",
+    "V4_E4M3_CODEC_TOKEN",
+    "V4_INT8_2K_D4_RMS",
+    "V4_INT8_2K_D4_S8",
+    "V4_INT8_2K_D4_SHA256",
+    "V4_INT8_2K_D4_U16",
+    "V4_INT8_4K_D4_RMS",
+    "V4_INT8_4K_D4_S8",
+    "V4_INT8_4K_D4_SHA256",
+    "V4_INT8_4K_D4_U16",
+    "V4_INT8_8K_D2_POC_RMS",
+    "V4_INT8_8K_D2_POC_S8",
+    "V4_INT8_8K_D2_POC_SHA256",
+    "V4_INT8_8K_D2_POC_U16",
+    "V4_INT8_8K_D2_RMS",
+    "V4_INT8_8K_D2_S8",
+    "V4_INT8_8K_D2_SHA256",
+    "V4_INT8_8K_D2_U16",
+    "V4_INT8_CODEC_CONTRACT",
+    "V4_INT8_CODEC_TOKEN",
+    "V4_INT8_ROW_SCALE_MODE",
+    "V4_INT8_SIGMA_MAX",
+    "V4_INT8_VALID_LUT_SIZES",
     "V4_K32_PERM",
     "V4_K32_PERM_INV",
     "V4_LUT_PERM_MUL",
@@ -2116,34 +2970,48 @@ __all__ = [
     "V4_VALID_SIGN_XOR_MODES",
     "V4RateSpec",
     "build_v4_hyb_lut",
+    "build_v4_int8_lut",
+    "build_v4_int8_poc_lut",
+    "decode_v4_int8_lut_u16_to_s8",
+    "decode_v4_int8_windows_f32",
+    "decode_v4_int8_windows_s8",
     "decode_v4_lut_u16_to_f32",
     "decode_v4_windows_f32",
     "decode_v4_windows_i8",
     "decode_v4_windows_u16",
+    "default_v4_int8_lut_for_mode",
     "default_v4_lut_for_mode",
     "encode_sinter_v4_matrix",
     "encode_sinter_v4_vernier_matrix",
+    "expand_v4_int8_lut_half2",
     "expand_v4_lut_to_half2",
     "extract_v4_windows_u32",
     "pack_block32_to_v4_rings",
     "pack_v4_ring_u32",
     "pad_v4_k64_superblocks",
     "prepare_v4_ldlq_chol",
+    "quant_ring64_v4_int8_wava",
     "quant_ring64_v4_wava",
+    "quantize_matrix_v4_int8",
     "quantize_v4_lut_to_int8",
     "resolve_v4_rate_id",
     "shard_v4_tp1_moe_to_tp2",
     "shard_v4_tp1_w1",
     "shard_v4_tp1_w2",
     "strip_v4_k64_padding",
+    "unpack_v4_int8_superblocks_to_f32",
+    "unpack_v4_int8_superblocks_to_s8",
     "unpack_v4_rings_to_block32",
     "unpack_v4_superblocks_to_f32",
     "unshard_v4_tp2_moe_to_tp1",
     "unshard_v4_tp2_w1",
     "unshard_v4_tp2_w2",
     "v4_default_s_bits",
+    "v4_int8_lut_rms",
+    "v4_int8_manifest_metadata",
     "v4_matrix_slab_bytes",
     "v4_rate_spec",
+    "validate_v4_int8_lut",
     "validate_v4_lut_u16",
     "validate_v4_sign_xor_mode",
 ]

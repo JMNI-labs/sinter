@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 
 from sinter.checkpoint import (
+    CODEC_CONTRACT_V4_INT8,
     SCHEMA_DENSE_DUAL2_STANDALONE,
     SCHEMA_HF_STANDALONE,
     SINTER_PRESETS,
@@ -35,6 +36,8 @@ from sinter.codec import (
 )
 from sinter.encoder import encode_sinter_matrix
 from sinter.v4 import (
+    V4_E4M3_CODEC_TOKEN,
+    V4_INT8_CODEC_TOKEN,
     V4_RATE_IDS,
     V4_SIGN_XOR_HASH_MSB_D2,
     V4_SIGN_XOR_PAIR_MSB_SWAP,
@@ -348,8 +351,35 @@ def _cmd_unshard(args: argparse.Namespace) -> int:
             raise ValueError(
                 f"--layout {args.layout!r} is only valid with --abi v3 (BVT v4 always uses hyb_n32k64)"
             )
-        t0, _ = load_safetensors(args.rank0)
-        t1, _ = load_safetensors(args.rank1)
+        t0, m0 = load_safetensors(args.rank0)
+        t1, m1 = load_safetensors(args.rank1)
+        is_int8_0 = (
+            m0.get("codec_token") == V4_INT8_CODEC_TOKEN
+            or m0.get("codec_contract") == CODEC_CONTRACT_V4_INT8
+        )
+        is_int8_1 = (
+            m1.get("codec_token") == V4_INT8_CODEC_TOKEN
+            or m1.get("codec_contract") == CODEC_CONTRACT_V4_INT8
+        )
+        if is_int8_0 != is_int8_1:
+            raise ValueError("Rank 0 and rank 1 shards disagree on HYB-INT8 vs HYB-E4M3 codec metadata")
+        codec_token = V4_INT8_CODEC_TOKEN if is_int8_0 else V4_E4M3_CODEC_TOKEN
+        out_meta: dict[str, str] | None = None
+        if is_int8_0:
+            prop_keys = (
+                "codec_contract",
+                "codec_token",
+                "row_scale_mode",
+                "sign_xor_mode",
+                "lut_sha256",
+                "lut_rms",
+            )
+            out_meta = {}
+            for k in prop_keys:
+                if (k in m0) != (k in m1) or m0.get(k) != m1.get(k):
+                    raise ValueError(f"Rank 0 and rank 1 shards disagree on metadata key {k!r}")
+                if k in m0:
+                    out_meta[k] = m0[k]
         merged = unshard_v4_tp2_moe_to_tp1(
             t0,
             t1,
@@ -357,10 +387,11 @@ def _cmd_unshard(args: argparse.Namespace) -> int:
             inter_local=args.inter_local,
             gated=not args.ungated,
             apply_h128=not args.no_h128,
+            codec_token=codec_token,
         )
-        save_safetensors(merged, args.output)
+        save_safetensors(merged, args.output, metadata=out_meta or None)
         print(
-            f"Unsharded TP2 -> TP1 (v4 hyb_n32k64, H={args.hidden}, I_full={2 * args.inter_local}) -> {args.output}"
+            f"Unsharded TP2 -> TP1 (v4 hyb_n32k64 {codec_token}, H={args.hidden}, I_full={2 * args.inter_local}) -> {args.output}"
         )
         return 0
 
@@ -396,6 +427,12 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
                 f"  Verified: {v['ok']}  Schema: {v.get('schema')}  "
                 f"Layout: {v.get('layout')}  Tensors: {v.get('num_tensors')}"
             )
+            if v.get("codec_token"):
+                print(f"  Codec Token: {v['codec_token']}")
+            if v.get("row_scale_mode"):
+                print(f"  Row Scale Mode: {v['row_scale_mode']}")
+            if v.get("lut_rms") is not None:
+                print(f"  LUT RMS: {v['lut_rms']:.8f}")
             if v.get("sign_xor_mode"):
                 print(f"  Sign-XOR Mode: {v['sign_xor_mode']}")
             print(f"  LUT SHA-256: {v.get('lut_sha256')}")
@@ -403,6 +440,12 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
                 print(f"  LUT Plane-2 SHA-256: {v['lut_plane2_sha256']}")
         else:
             print(f"  Size: {info['size_bytes']} B  Tensors: {len(info['tensors'])}")
+            if info.get("codec_token"):
+                print(f"  Codec Token: {info['codec_token']}")
+            if info.get("row_scale_mode"):
+                print(f"  Row Scale Mode: {info['row_scale_mode']}")
+            if info.get("lut_rms") is not None:
+                print(f"  LUT RMS: {info['lut_rms']:.8f}")
             if info.get("sign_xor_mode"):
                 print(f"  Sign-XOR Mode: {info['sign_xor_mode']}")
             if info.get("lut_sha256"):
