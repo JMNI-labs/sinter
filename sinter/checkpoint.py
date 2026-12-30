@@ -28,18 +28,27 @@ from sinter.codec import (
     validate_codebook_lut_u16,
 )
 from sinter.v4 import (
+    CANONICAL_V4_INT8_LUT_SHA256S_BY_MODE,
     CANONICAL_V4_P1_4K_D4_SHA256,
     CANONICAL_V4_P1_8K_D2_SHA256,
     CANONICAL_V4_P2_4K_D4_SHA256,
     V4_ABI_VERSION,
+    V4_E4M3_CODEC_TOKEN,
+    V4_INT8_CODEC_CONTRACT,
+    V4_INT8_CODEC_TOKEN,
+    V4_INT8_ROW_SCALE_MODE,
     V4_RATE_IDS,
     V4_RATE_SPECS,
     V4_RESERVED_RATE_IDS,
     V4_SIGN_XOR_HASH_MSB_D2,
     V4_SIGN_XOR_PAIR_MSB_SWAP,
     V4_S_BITS_FAST,
+    V4_S_BITS_FLAGSHIP,
     V4_TILE_LAYOUT,
+    default_v4_int8_lut_for_mode,
     default_v4_lut_for_mode,
+    v4_int8_lut_rms,
+    validate_v4_int8_lut,
     validate_v4_lut_u16,
     validate_v4_sign_xor_mode,
 )
@@ -56,6 +65,7 @@ SUPPORTED_CHECKPOINT_SCHEMAS: Final[frozenset[str]] = frozenset(
 _V3_VALID_LAYOUTS: Final[frozenset[str]] = frozenset({"sinter_tiles", "bvt_sb"})
 CODEC_CONTRACT: Final[str] = "bvt_pair_e4m3_v1"
 CODEC_CONTRACT_V4: Final[str] = V4_ABI_VERSION
+CODEC_CONTRACT_V4_INT8: Final[str] = V4_INT8_CODEC_CONTRACT
 MAX_SAFETENSORS_HEADER_BYTES: Final[int] = 100 * 1024 * 1024
 
 # ---------------------------------------------------------------------------
@@ -407,9 +417,10 @@ def _verify_shards_and_tensors(
     manifest: Mapping[str, Any],
     checksummed_paths: Mapping[str, str],
     errors: list[str],
-) -> tuple[dict[str, np.ndarray], int]:
+) -> tuple[dict[str, np.ndarray], int, list[tuple[str, dict[str, str]]]]:
     """Verify shards, ``SHA256SUMS.txt`` coverage, extra ``.safetensors`` files, and tensor hashes."""
     all_tensors: dict[str, np.ndarray] = {}
+    shard_metas: list[tuple[str, dict[str, str]]] = []
     total_shard_bytes = 0
     declared_shard_paths: set[str] = set()
 
@@ -456,7 +467,8 @@ def _verify_shards_and_tensors(
                 if actual_sha != exp_sha.lower():
                     errors.append(f"Manifest shard SHA256 mismatch for {rel_norm}")
             try:
-                st_tensors, _ = load_safetensors(sp)
+                st_tensors, st_meta = load_safetensors(sp)
+                shard_metas.append((rel_norm, st_meta))
                 for tname, tarr in st_tensors.items():
                     if tname in all_tensors:
                         errors.append(f"Duplicate tensor {tname!r} across shards")
@@ -522,7 +534,7 @@ def _verify_shards_and_tensors(
                         f"Tensor {tname!r} SHA256 mismatch: {actual_tsha} != {exp_tsha.lower()}"
                     )
 
-    return all_tensors, total_shard_bytes
+    return all_tensors, total_shard_bytes, shard_metas
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +683,7 @@ def verify_sinter_checkpoint(checkpoint_dir: str | Path) -> dict[str, Any]:
 
     # Verify SHA256SUMS.txt, shards, extra .safetensors, and every tensor entry
     checksummed_paths, checked_files = _verify_checksums_file(root, errors)
-    all_tensors, total_shard_bytes = _verify_shards_and_tensors(root, manifest, checksummed_paths, errors)
+    all_tensors, total_shard_bytes, _ = _verify_shards_and_tensors(root, manifest, checksummed_paths, errors)
 
     # Verify embedded codebook_lut_u16 and mandatory manifest lut.sha256
     lut_sha256: str | None = None
@@ -770,18 +782,30 @@ def save_sinter_v4_checkpoint(
     sign_xor_mode: str = V4_SIGN_XOR_HASH_MSB_D2,
     lut_u16: np.ndarray | None = None,
     rate_ids: tuple[int, ...] | list[int] = V4_RATE_IDS,
-    rate_s_bits: tuple[int, ...] | list[int] = V4_S_BITS_FAST,
+    rate_s_bits: tuple[int, ...] | list[int] | None = None,
     lut_plane2_u16: np.ndarray | None = None,
     vernier_delta: int | None = None,
+    codec_token: str = V4_E4M3_CODEC_TOKEN,
     shard_name: str = "model.safetensors",
     manifest_extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Write a standalone BVT v4 (``bvt_v4_n32k64``) checkpoint with canonical LUT SHA-256 & ``SHA256SUMS.txt``."""
+    """Write a standalone BVT v4 (``bvt_v4_n32k64`` / ``HYB-E4M3`` or ``HYB-INT8``) checkpoint."""
+    if codec_token not in (V4_E4M3_CODEC_TOKEN, V4_INT8_CODEC_TOKEN):
+        raise ValueError(
+            f"Unsupported BVT v4 codec_token={codec_token!r}; "
+            f"expected {V4_E4M3_CODEC_TOKEN!r} or {V4_INT8_CODEC_TOKEN!r}"
+        )
+    is_int8 = codec_token == V4_INT8_CODEC_TOKEN
     mode = validate_v4_sign_xor_mode(sign_xor_mode)
-    if any(isinstance(r, bool) for r in rate_ids) or any(isinstance(s, bool) for s in rate_s_bits):
+    resolved_rate_s_bits = (
+        (V4_S_BITS_FLAGSHIP if is_int8 else V4_S_BITS_FAST)
+        if rate_s_bits is None
+        else rate_s_bits
+    )
+    if any(isinstance(r, bool) for r in rate_ids) or any(isinstance(s, bool) for s in resolved_rate_s_bits):
         raise ValueError("rate_ids and rate_s_bits must contain integers, not booleans")
     rids = [int(r) for r in rate_ids]
-    sbs = [int(s) for s in rate_s_bits]
+    sbs = [int(s) for s in resolved_rate_s_bits]
     if not rids or len(rids) != len(sbs):
         raise ValueError(f"rate_ids ({rids}) and rate_s_bits ({sbs}) must be non-empty and equal length")
     if len(set(rids)) != len(rids):
@@ -795,15 +819,32 @@ def save_sinter_v4_checkpoint(
             raise ValueError(f"BVT v4 rate_id={r} has invalid s_bits={s} (L={s + ks} must be <= 18)")
         rk_steps.append(ks)
 
-    default_lut1, _, canonical_sha1 = default_v4_lut_for_mode(mode, plane=1)
-    lut1_arr = validate_v4_lut_u16(
-        default_lut1 if lut_u16 is None else lut_u16,
-        mode,
-        expected_sha256=canonical_sha1,
-    )
-    lut1_sha256 = hashlib.sha256(lut1_arr.astype("<u2", copy=False).tobytes()).hexdigest()
+    lut1_rms: float | None = None
+    if is_int8:
+        if lut_u16 is None:
+            default_lut1, lut1_rms, canonical_sha1 = default_v4_int8_lut_for_mode(mode)
+            lut1_arr = validate_v4_int8_lut(default_lut1, mode, expected_sha256=canonical_sha1)
+            lut1_sha256 = canonical_sha1
+        else:
+            lut1_arr = validate_v4_int8_lut(lut_u16, mode)
+            lut1_sha256 = hashlib.sha256(lut1_arr.astype("<u2", copy=False).tobytes()).hexdigest()
+            if lut1_sha256 not in CANONICAL_V4_INT8_LUT_SHA256S_BY_MODE[mode]:
+                raise ValueError(
+                    f"HYB-INT8 checkpoint LUT SHA-256 {lut1_sha256} is not a canonical LUT for mode={mode!r}"
+                )
+            lut1_rms = v4_int8_lut_rms(lut1_arr)
+    else:
+        default_lut1, _, canonical_sha1 = default_v4_lut_for_mode(mode, plane=1)
+        lut1_arr = validate_v4_lut_u16(
+            default_lut1 if lut_u16 is None else lut_u16,
+            mode,
+            expected_sha256=canonical_sha1,
+        )
+        lut1_sha256 = hashlib.sha256(lut1_arr.astype("<u2", copy=False).tobytes()).hexdigest()
 
     is_vernier = (lut_plane2_u16 is not None) or (vernier_delta is not None)
+    if is_int8 and is_vernier:
+        raise ValueError("HYB-INT8 (bvt_pair_int8_v1) is single-plane; Vernier Plane 2 is not supported")
     vernier_block: dict[str, Any] | None = None
     lut2_arr: np.ndarray | None = None
     if is_vernier:
@@ -843,13 +884,18 @@ def save_sinter_v4_checkpoint(
     if lut2_arr is not None:
         shard_tensors["codebook_lut_plane2_u16"] = lut2_arr
 
+    contract = CODEC_CONTRACT_V4_INT8 if is_int8 else CODEC_CONTRACT_V4
     st_meta = {
-        "codec_contract": CODEC_CONTRACT_V4,
+        "codec_contract": contract,
         "schema": SCHEMA_BVT_V4_STANDALONE,
         "tile_layout": V4_TILE_LAYOUT,
         "sign_xor_mode": mode,
         "lut_sha256": lut1_sha256,
     }
+    if is_int8:
+        st_meta["codec_token"] = V4_INT8_CODEC_TOKEN
+        st_meta["row_scale_mode"] = V4_INT8_ROW_SCALE_MODE
+        st_meta["lut_rms"] = f"{lut1_rms:.10f}"
     if vernier_block is not None:
         st_meta["vernier_delta"] = str(vernier_block["delta"])
         st_meta["lut_plane2_sha256"] = str(vernier_block["lut_plane2_sha256"])
@@ -865,20 +911,24 @@ def save_sinter_v4_checkpoint(
         for k, v in sorted(shard_tensors.items())
     }
 
+    lut_entry: dict[str, Any] = {
+        "tensor_name": "codebook_lut_u16",
+        "entries": int(lut1_arr.shape[0]),
+        "sha256": lut1_sha256,
+    }
+    if is_int8:
+        lut_entry["rms"] = lut1_rms
+
     manifest: dict[str, Any] = {
         "schema": SCHEMA_BVT_V4_STANDALONE,
-        "codec_contract": CODEC_CONTRACT_V4,
+        "codec_contract": contract,
         "tile_layout": V4_TILE_LAYOUT,
         "layout": V4_TILE_LAYOUT,
         "sign_xor_mode": mode,
         "rate_ids": rids,
         "rate_k_step": rk_steps,
         "rate_s_bits": sbs,
-        "lut": {
-            "tensor_name": "codebook_lut_u16",
-            "entries": int(lut1_arr.shape[0]),
-            "sha256": lut1_sha256,
-        },
+        "lut": lut_entry,
         "shards": [
             {
                 "path": shard_rel,
@@ -889,6 +939,10 @@ def save_sinter_v4_checkpoint(
         "tensors": tensor_entries,
         **(dict(manifest_extra) if manifest_extra else {}),
     }
+    if is_int8:
+        manifest["codec_token"] = V4_INT8_CODEC_TOKEN
+        manifest["row_scale_mode"] = V4_INT8_ROW_SCALE_MODE
+        manifest["lut_rms"] = lut1_rms
     if vernier_block is not None:
         manifest["vernier"] = vernier_block
 
@@ -927,10 +981,41 @@ def verify_sinter_v4_checkpoint(checkpoint_dir: str | Path) -> dict[str, Any]:
     schema = manifest.get("schema")
     if schema != SCHEMA_BVT_V4_STANDALONE:
         errors.append(f"Expected BVT v4 schema {SCHEMA_BVT_V4_STANDALONE!r}, got {schema!r}")
-    if manifest.get("codec_contract") != CODEC_CONTRACT_V4:
-        errors.append(
-            f"Expected codec_contract {CODEC_CONTRACT_V4!r}, got {manifest.get('codec_contract')!r}"
-        )
+    is_int8 = (
+        manifest.get("codec_token") == V4_INT8_CODEC_TOKEN
+        or manifest.get("codec_contract") == CODEC_CONTRACT_V4_INT8
+    )
+    if is_int8:
+        if manifest.get("codec_contract") != CODEC_CONTRACT_V4_INT8:
+            errors.append(
+                f"Expected HYB-INT8 codec_contract {CODEC_CONTRACT_V4_INT8!r}, "
+                f"got {manifest.get('codec_contract')!r}"
+            )
+        if manifest.get("codec_token") != V4_INT8_CODEC_TOKEN:
+            errors.append(
+                f"Expected HYB-INT8 codec_token {V4_INT8_CODEC_TOKEN!r}, "
+                f"got {manifest.get('codec_token')!r}"
+            )
+        if manifest.get("row_scale_mode") != V4_INT8_ROW_SCALE_MODE:
+            errors.append(
+                f"Expected HYB-INT8 row_scale_mode {V4_INT8_ROW_SCALE_MODE!r}, "
+                f"got {manifest.get('row_scale_mode')!r}"
+            )
+    else:
+        if manifest.get("codec_contract") != CODEC_CONTRACT_V4:
+            errors.append(
+                f"Expected codec_contract {CODEC_CONTRACT_V4!r}, got {manifest.get('codec_contract')!r}"
+            )
+        raw_ct = manifest.get("codec_token")
+        if raw_ct is not None and raw_ct != V4_E4M3_CODEC_TOKEN:
+            errors.append(
+                f"Unexpected codec_token {raw_ct!r} on HYB-E4M3 checkpoint "
+                f"(expected omitted or {V4_E4M3_CODEC_TOKEN!r})"
+            )
+        if manifest.get("row_scale_mode") is not None:
+            errors.append(
+                f"Unexpected row_scale_mode {manifest.get('row_scale_mode')!r} on HYB-E4M3 checkpoint"
+            )
     if manifest.get("tile_layout") != V4_TILE_LAYOUT:
         errors.append(
             f"Expected tile_layout {V4_TILE_LAYOUT!r}, got {manifest.get('tile_layout')!r}"
@@ -971,38 +1056,172 @@ def verify_sinter_v4_checkpoint(checkpoint_dir: str | Path) -> dict[str, Any]:
 
     # Verify SHA256SUMS.txt, shards, extra .safetensors, and every tensor entry
     checksummed_paths, checked_files = _verify_checksums_file(root, errors)
-    all_tensors, total_shard_bytes = _verify_shards_and_tensors(root, manifest, checksummed_paths, errors)
+    all_tensors, total_shard_bytes, shard_metas = _verify_shards_and_tensors(
+        root, manifest, checksummed_paths, errors
+    )
 
-    # Verify canonical MUL_0xCB622CEC Plane-1 LUT & mandatory lut.sha256
+    # Verify canonical Plane-1 LUT & mandatory lut metadata fields
     lut_sha256: str | None = None
+    verified_lut_rms: float | None = None
     lut_meta = manifest.get("lut")
-    manifest_lut_sha = lut_meta.get("sha256") if isinstance(lut_meta, dict) else None
-    if not _is_hex_sha256(manifest_lut_sha):
-        errors.append("Manifest lut.sha256 must be a non-empty 64-char hex SHA-256")
+    manifest_lut_sha: str | None = None
+    manifest_lut_entries: int | None = None
+    lut_meta_rms_val: float | None = None
+    top_rms_val: float | None = None
+
+    if not isinstance(lut_meta, dict):
+        errors.append("Manifest must declare a lut object")
+    else:
+        if lut_meta.get("tensor_name") != "codebook_lut_u16":
+            errors.append(
+                f"Manifest lut.tensor_name must be 'codebook_lut_u16', got {lut_meta.get('tensor_name')!r}"
+            )
+        raw_entries = lut_meta.get("entries")
+        if not _is_strict_int(raw_entries) or raw_entries <= 0:
+            errors.append(f"Manifest lut.entries must be a positive integer, got {raw_entries!r}")
+        else:
+            manifest_lut_entries = raw_entries
+        raw_sha = lut_meta.get("sha256")
+        if not _is_hex_sha256(raw_sha):
+            errors.append("Manifest lut.sha256 must be a non-empty 64-char hex SHA-256")
+        else:
+            manifest_lut_sha = raw_sha.lower()
+
+    if is_int8:
+        raw_top_rms = manifest.get("lut_rms")
+        if (
+            not isinstance(raw_top_rms, (int, float))
+            or isinstance(raw_top_rms, bool)
+            or not math.isfinite(float(raw_top_rms))
+            or float(raw_top_rms) <= 0.0
+        ):
+            errors.append(f"HYB-INT8 manifest missing valid positive finite lut_rms, got {raw_top_rms!r}")
+        else:
+            top_rms_val = float(raw_top_rms)
+
+        raw_lut_rms = lut_meta.get("rms") if isinstance(lut_meta, dict) else None
+        if (
+            not isinstance(raw_lut_rms, (int, float))
+            or isinstance(raw_lut_rms, bool)
+            or not math.isfinite(float(raw_lut_rms))
+            or float(raw_lut_rms) <= 0.0
+        ):
+            errors.append(f"HYB-INT8 manifest lut.rms missing valid positive finite float, got {raw_lut_rms!r}")
+        else:
+            lut_meta_rms_val = float(raw_lut_rms)
 
     if "codebook_lut_u16" not in all_tensors:
         errors.append("Missing embedded codebook_lut_u16 tensor")
     elif mode is not None:
-        expected_canon_p1 = (
-            CANONICAL_V4_P1_8K_D2_SHA256
-            if mode == V4_SIGN_XOR_HASH_MSB_D2
-            else CANONICAL_V4_P1_4K_D4_SHA256
-        )
-        try:
-            lut_arr = validate_v4_lut_u16(
-                all_tensors["codebook_lut_u16"], mode, expected_sha256=expected_canon_p1
+        if is_int8:
+            try:
+                lut_arr = validate_v4_int8_lut(all_tensors["codebook_lut_u16"], mode)
+                if manifest_lut_entries is not None and manifest_lut_entries != int(lut_arr.shape[0]):
+                    errors.append(
+                        f"Manifest lut.entries mismatch: {manifest_lut_entries} != {int(lut_arr.shape[0])}"
+                    )
+                lut_sha256 = hashlib.sha256(lut_arr.astype("<u2", copy=False).tobytes()).hexdigest()
+                if lut_sha256 not in CANONICAL_V4_INT8_LUT_SHA256S_BY_MODE[mode]:
+                    errors.append(
+                        f"HYB-INT8 codebook_lut_u16 SHA256 {lut_sha256} is not canonical for mode={mode!r}"
+                    )
+                if manifest_lut_sha is not None and lut_sha256 != manifest_lut_sha:
+                    errors.append(
+                        f"Manifest LUT SHA256 mismatch: {lut_sha256} != {manifest_lut_sha}"
+                    )
+                verified_lut_rms = v4_int8_lut_rms(lut_arr)
+                if top_rms_val is not None and abs(top_rms_val - verified_lut_rms) > 1e-7:
+                    errors.append(
+                        f"HYB-INT8 manifest lut_rms mismatch: {top_rms_val:.10f} != {verified_lut_rms:.10f}"
+                    )
+                if lut_meta_rms_val is not None and abs(lut_meta_rms_val - verified_lut_rms) > 1e-7:
+                    errors.append(
+                        f"HYB-INT8 manifest lut.rms mismatch: {lut_meta_rms_val:.10f} != {verified_lut_rms:.10f}"
+                    )
+            except Exception as exc:
+                errors.append(f"Invalid HYB-INT8 codebook_lut_u16: {exc}")
+        else:
+            expected_canon_p1 = (
+                CANONICAL_V4_P1_8K_D2_SHA256
+                if mode == V4_SIGN_XOR_HASH_MSB_D2
+                else CANONICAL_V4_P1_4K_D4_SHA256
             )
-            lut_sha256 = hashlib.sha256(lut_arr.astype("<u2", copy=False).tobytes()).hexdigest()
-            if _is_hex_sha256(manifest_lut_sha) and lut_sha256 != manifest_lut_sha.lower():
-                errors.append(f"Manifest LUT SHA256 mismatch: {lut_sha256} != {manifest_lut_sha.lower()}")
-        except Exception as exc:
-            errors.append(f"Invalid BVT v4 codebook_lut_u16: {exc}")
+            try:
+                lut_arr = validate_v4_lut_u16(
+                    all_tensors["codebook_lut_u16"], mode, expected_sha256=expected_canon_p1
+                )
+                if manifest_lut_entries is not None and manifest_lut_entries != int(lut_arr.shape[0]):
+                    errors.append(
+                        f"Manifest lut.entries mismatch: {manifest_lut_entries} != {int(lut_arr.shape[0])}"
+                    )
+                lut_sha256 = hashlib.sha256(lut_arr.astype("<u2", copy=False).tobytes()).hexdigest()
+                if manifest_lut_sha is not None and lut_sha256 != manifest_lut_sha:
+                    errors.append(f"Manifest LUT SHA256 mismatch: {lut_sha256} != {manifest_lut_sha}")
+            except Exception as exc:
+                errors.append(f"Invalid BVT v4 codebook_lut_u16: {exc}")
+
+    # Verify per-shard safetensors __metadata__ consistency against bvt_manifest.json (anti-split-brain)
+    expected_contract = CODEC_CONTRACT_V4_INT8 if is_int8 else CODEC_CONTRACT_V4
+    expected_token = V4_INT8_CODEC_TOKEN if is_int8 else V4_E4M3_CODEC_TOKEN
+    expected_lut_sha_ref = lut_sha256 or manifest_lut_sha
+    for shard_rel, st_meta in shard_metas:
+        if "codec_contract" in st_meta and st_meta["codec_contract"] != expected_contract:
+            errors.append(
+                f"Shard {shard_rel} __metadata__.codec_contract={st_meta['codec_contract']!r} "
+                f"conflicts with manifest ({expected_contract!r})"
+            )
+        if "codec_token" in st_meta and st_meta["codec_token"] != expected_token:
+            errors.append(
+                f"Shard {shard_rel} __metadata__.codec_token={st_meta['codec_token']!r} "
+                f"conflicts with manifest ({expected_token!r})"
+            )
+        if "row_scale_mode" in st_meta:
+            if not is_int8 or st_meta["row_scale_mode"] != V4_INT8_ROW_SCALE_MODE:
+                errors.append(
+                    f"Shard {shard_rel} __metadata__.row_scale_mode={st_meta['row_scale_mode']!r} "
+                    f"conflicts with manifest"
+                )
+        if "sign_xor_mode" in st_meta and st_meta["sign_xor_mode"] != raw_mode:
+            errors.append(
+                f"Shard {shard_rel} __metadata__.sign_xor_mode={st_meta['sign_xor_mode']!r} "
+                f"conflicts with manifest ({raw_mode!r})"
+            )
+        if "lut_sha256" in st_meta:
+            st_sha = st_meta["lut_sha256"]
+            if not _is_hex_sha256(st_sha):
+                errors.append(f"Shard {shard_rel} __metadata__.lut_sha256 is invalid: {st_sha!r}")
+            elif expected_lut_sha_ref is not None and st_sha.lower() != expected_lut_sha_ref:
+                errors.append(
+                    f"Shard {shard_rel} __metadata__.lut_sha256={st_sha.lower()} "
+                    f"conflicts with manifest ({expected_lut_sha_ref})"
+                )
+        if "lut_rms" in st_meta:
+            if not is_int8:
+                errors.append(f"Shard {shard_rel} has unexpected __metadata__.lut_rms on HYB-E4M3 checkpoint")
+            else:
+                try:
+                    st_rms = float(st_meta["lut_rms"])
+                    if not math.isfinite(st_rms) or st_rms <= 0.0:
+                        raise ValueError("non-finite or non-positive")
+                except ValueError:
+                    errors.append(
+                        f"Shard {shard_rel} __metadata__.lut_rms is not a valid finite float: {st_meta['lut_rms']!r}"
+                    )
+                else:
+                    ref_rms = verified_lut_rms if verified_lut_rms is not None else top_rms_val
+                    if ref_rms is not None and abs(st_rms - ref_rms) > 1e-7:
+                        errors.append(
+                            f"Shard {shard_rel} __metadata__.lut_rms={st_rms:.10f} "
+                            f"conflicts with manifest ({ref_rms:.10f})"
+                        )
 
     # Verify optional Vernier Plane-2 contract
     lut_plane2_sha256: str | None = None
     vernier_meta = manifest.get("vernier")
     if vernier_meta is not None:
-        if not isinstance(vernier_meta, dict):
+        if is_int8:
+            errors.append("HYB-INT8 (bvt_pair_int8_v1) is single-plane and forbids a vernier block")
+        elif not isinstance(vernier_meta, dict):
             errors.append("Manifest vernier block must be an object")
         else:
             if mode != V4_SIGN_XOR_PAIR_MSB_SWAP:
@@ -1112,7 +1331,7 @@ def verify_sinter_v4_checkpoint(checkpoint_dir: str | Path) -> dict[str, Any]:
                                     f"{tuple(sb2_arr.shape)} != {exp_shape2}"
                                 )
 
-    return {
+    report_out: dict[str, Any] = {
         "ok": len(errors) == 0,
         "errors": errors,
         "schema": schema,
@@ -1126,6 +1345,11 @@ def verify_sinter_v4_checkpoint(checkpoint_dir: str | Path) -> dict[str, Any]:
         "num_tensors": len(all_tensors),
         "total_shard_bytes": total_shard_bytes,
     }
+    if is_int8:
+        report_out["codec_token"] = manifest.get("codec_token")
+        report_out["row_scale_mode"] = manifest.get("row_scale_mode")
+        report_out["lut_rms"] = verified_lut_rms
+    return report_out
 
 
 def inspect_sinter_path(path: str | Path) -> dict[str, Any]:
@@ -1142,18 +1366,96 @@ def inspect_sinter_path(path: str | Path) -> dict[str, Any]:
                     manifest = loaded
         except Exception:
             manifest = {}
-        return {
+        dir_out: dict[str, Any] = {
             "kind": "checkpoint_dir",
             "path": str(p),
             "verification": report,
             "manifest": manifest,
         }
+        for key in ("codec_token", "row_scale_mode", "lut_rms"):
+            if report.get(key) is not None:
+                dir_out[key] = report[key]
+        return dir_out
     if p.is_file() and p.suffix == ".safetensors":
         tensors, meta = load_safetensors(p)
         lut_sha: str | None = None
         lut_plane2_sha: str | None = None
-        is_v4 = meta.get("codec_contract") == CODEC_CONTRACT_V4
-        if is_v4:
+        lut_rms_out: float | None = None
+        is_v4_int8 = (
+            meta.get("codec_contract") == CODEC_CONTRACT_V4_INT8
+            or meta.get("codec_token") == V4_INT8_CODEC_TOKEN
+        )
+        is_v4 = (not is_v4_int8) and (meta.get("codec_contract") == CODEC_CONTRACT_V4)
+        if is_v4_int8:
+            if meta.get("codec_contract") != CODEC_CONTRACT_V4_INT8:
+                raise ValueError(
+                    f"HYB-INT8 safetensors codec_contract mismatch: "
+                    f"expected {CODEC_CONTRACT_V4_INT8!r}, got {meta.get('codec_contract')!r}"
+                )
+            if meta.get("codec_token") != V4_INT8_CODEC_TOKEN:
+                raise ValueError(
+                    f"HYB-INT8 safetensors codec_token mismatch: "
+                    f"expected {V4_INT8_CODEC_TOKEN!r}, got {meta.get('codec_token')!r}"
+                )
+            if meta.get("row_scale_mode") != V4_INT8_ROW_SCALE_MODE:
+                raise ValueError(
+                    f"HYB-INT8 safetensors row_scale_mode mismatch: "
+                    f"expected {V4_INT8_ROW_SCALE_MODE!r}, got {meta.get('row_scale_mode')!r}"
+                )
+            if "codebook_lut_plane2_u16" in tensors:
+                raise ValueError("HYB-INT8 safetensors forbids Vernier codebook_lut_plane2_u16 tensor")
+            raw_mode = meta.get("sign_xor_mode")
+            if raw_mode is not None:
+                mode = validate_v4_sign_xor_mode(raw_mode)
+            elif "codebook_lut_u16" in tensors:
+                raw_lut = tensors["codebook_lut_u16"]
+                mode = (
+                    V4_SIGN_XOR_HASH_MSB_D2
+                    if raw_lut.ndim == 1 and int(raw_lut.shape[0]) == 4096
+                    else V4_SIGN_XOR_PAIR_MSB_SWAP
+                )
+            else:
+                raise ValueError("HYB-INT8 safetensors missing sign_xor_mode metadata")
+
+            parsed_meta_rms: float | None = None
+            if "lut_rms" in meta:
+                try:
+                    parsed_meta_rms = float(meta["lut_rms"])
+                except ValueError as exc:
+                    raise ValueError(
+                        f"HYB-INT8 safetensors lut_rms is not a valid float: {meta['lut_rms']!r}"
+                    ) from exc
+                if not math.isfinite(parsed_meta_rms) or parsed_meta_rms <= 0.0:
+                    raise ValueError(
+                        f"HYB-INT8 safetensors lut_rms must be positive and finite, got {meta['lut_rms']!r}"
+                    )
+
+            if "codebook_lut_u16" in tensors:
+                exp_sha = meta.get("lut_sha256")
+                if exp_sha is not None and not _is_hex_sha256(exp_sha):
+                    raise ValueError(f"HYB-INT8 safetensors lut_sha256 is invalid: {exp_sha!r}")
+                lut = validate_v4_int8_lut(
+                    tensors["codebook_lut_u16"],
+                    mode,
+                    expected_sha256=exp_sha,
+                )
+                lut_sha = hashlib.sha256(lut.astype("<u2", copy=False).tobytes()).hexdigest()
+                if lut_sha not in CANONICAL_V4_INT8_LUT_SHA256S_BY_MODE[mode]:
+                    raise ValueError(
+                        f"HYB-INT8 safetensors codebook_lut_u16 SHA256 {lut_sha} "
+                        f"is not canonical for mode={mode!r}"
+                    )
+                computed_rms = v4_int8_lut_rms(lut)
+                if parsed_meta_rms is None:
+                    raise ValueError("HYB-INT8 safetensors with codebook_lut_u16 missing lut_rms metadata")
+                if abs(parsed_meta_rms - computed_rms) > 1e-7:
+                    raise ValueError(
+                        f"HYB-INT8 safetensors lut_rms mismatch: {parsed_meta_rms:.10f} != {computed_rms:.10f}"
+                    )
+                lut_rms_out = computed_rms
+            elif parsed_meta_rms is not None:
+                lut_rms_out = parsed_meta_rms
+        elif is_v4:
             mode = meta.get("sign_xor_mode")
             if "codebook_lut_u16" in tensors:
                 if mode is None:
@@ -1186,6 +1488,11 @@ def inspect_sinter_path(path: str | Path) -> dict[str, Any]:
         }
         if meta.get("sign_xor_mode") is not None:
             out["sign_xor_mode"] = meta["sign_xor_mode"]
+        if is_v4_int8:
+            out["codec_token"] = meta["codec_token"]
+            out["row_scale_mode"] = meta["row_scale_mode"]
+            if lut_rms_out is not None:
+                out["lut_rms"] = lut_rms_out
         if lut_plane2_sha is not None:
             out["lut_plane2_sha256"] = lut_plane2_sha
         return out
@@ -1359,6 +1666,7 @@ def plan_mac_budget(
 __all__ = [
     "CODEC_CONTRACT",
     "CODEC_CONTRACT_V4",
+    "CODEC_CONTRACT_V4_INT8",
     "MAX_SAFETENSORS_HEADER_BYTES",
     "SCHEMA_BVT_V4_STANDALONE",
     "SCHEMA_DENSE_DUAL2_STANDALONE",
