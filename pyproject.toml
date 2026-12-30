@@ -12,11 +12,6 @@ requires-python = ">=3.10"
 authors = [
     {name = "JMNI Labs"},
 ]
-
-[project.urls]
-Homepage = "https://github.com/JMNI-labs/sinter"
-Repository = "https://github.com/JMNI-labs/sinter"
-Issues = "https://github.com/JMNI-labs/sinter/issues"
 keywords = [
     "quantization",
     "trellis-quantization",
@@ -50,6 +45,11 @@ dependencies = [
 torch = ["torch>=2.3"]
 safetensors = ["safetensors>=0.4"]
 dev = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://github.com/JMNI-labs/sinter"
+Repository = "https://github.com/JMNI-labs/sinter"
+Issues = "https://github.com/JMNI-labs/sinter/issues"
 
 [project.scripts]
 sinter = "sinter.cli:main"
