@@ -10,9 +10,9 @@
 ## 4. What evidence supports those claims?
 <!-- pytest -W error, bit-exact / numerical verification results, skipped checks, and reproduction commands. -->
 
-## Contributor Sign-off & AI Disclosure
+## Contributor Sign-off
 <!-- Required for external contributors before merge (see CONTRIBUTING.md and CLA.md).
-     Signed-off-by must be a human name and email. Anthropic / Claude models and tools are prohibited. -->
-- `Signed-off-by: Your Name <you@example.com> (agreeing to CLA.md)`
-- `Discord: your_discord_handle`
-- `AI-assisted-by: none`
+     Signed-off-by may be your name, handle, or permitted AI model (no email required; Discord is optional).
+     Anthropic / Claude models and tools are prohibited. -->
+- `Signed-off-by: your_name_or_model (agreeing to CLA.md)`
+- `Discord: (optional)`

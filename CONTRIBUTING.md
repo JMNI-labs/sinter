@@ -18,17 +18,15 @@ Apple Silicon ↔ Blackwell checkpoint interchange, and fail-closed verification
   repositories. PRs or commits using Claude models or carrying Claude/Anthropic
   attribution (such as `Co-Authored-By: Claude` or `Generated with Claude Code`)
   are automatically rejected.
-- **License, CLA Sign-off & AI Disclosure:** This repository is licensed under
-  `Apache-2.0` (see [LICENSE](LICENSE), [NOTICE](NOTICE), and [CLA.md](CLA.md)).
-  External contributors must include the following in their PR description (or
-  first PR comment) before merge. `Signed-off-by:` must be a **human** name and
-  email (a model cannot legally sign `CLA.md`); disclose any permitted AI
-  assistance on `AI-assisted-by:`:
+- **License & CLA Sign-off:** This repository is licensed under `Apache-2.0`
+  (see [LICENSE](LICENSE), [NOTICE](NOTICE), and [CLA.md](CLA.md)). External
+  contributors must include a `Signed-off-by:` line in their PR description (or
+  first PR comment) before merge — a name, GitHub handle, or permitted AI model
+  name is fine (no email or contact info required; `Discord:` is optional):
 
   ```text
-  Signed-off-by: Your Name <you@example.com> (agreeing to CLA.md)
-  Discord: your_discord_handle
-  AI-assisted-by: none (or model name — Anthropic/Claude models are prohibited)
+  Signed-off-by: your_name_or_model (agreeing to CLA.md)
+  Discord: optional
   ```
 
   Maintainers commit as `Nero <7368070+nero-@users.noreply.github.com>`.
